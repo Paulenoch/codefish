@@ -1,0 +1,17 @@
+<idea-plugin>
+    <id>com.codefish.reader</id>
+    <name>CodeFish</name>
+    <vendor>CodeFish</vendor>
+    <description>CodeFish connects GoLand to local Codex and Claude conversations and provides a reader for Xiaohongshu recommendations, search, notes, and comments via a local MCP.</description>
+
+    <depends>com.intellij.modules.platform</depends>
+    <depends>com.intellij.modules.go</depends>
+    <depends optional="true" config-file="codefish-jcef.xml">com.intellij.modules.jcef</depends>
+
+    <extensions defaultExtensionNs="com.intellij">
+        <toolWindow id="CodeFish" anchor="right" icon="AllIcons.Actions.Preview"
+                    factoryClass="com.codefish.CodeFishToolWindowFactory"/>
+        <applicationConfigurable id="com.codefish.settings" displayName="CodeFish"
+                                 instance="com.codefish.CodeFishConfigurable"/>
+    </extensions>
+</idea-plugin>

@@ -1,0 +1,16 @@
+.gradle/
+.intellijPlatform/
+.idea/
+.kotlin/
+build/
+out/
+.DS_Store
+frontend/node_modules/
+frontend/dist/
+/mcp/xiaohongshu-mcp
+/mcp/login
+/mcp/bin/
+/mcp/*.log
+/mcp/.env*
+**/cookies.json
+**/session.json
