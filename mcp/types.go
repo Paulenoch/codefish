@@ -49,6 +49,8 @@ type CommentLoadConfig struct {
 
 // FeedDetailRequest Feed详情请求
 type FeedDetailRequest struct {
+	// 新 Reader 提交已收到的评论和回复数。未传时沿用完整详情响应。
+	KnownComments   map[string]int     `json:"known_comments,omitempty"`
 	FeedID          string             `json:"feed_id" binding:"required"`
 	XsecToken       string             `json:"xsec_token" binding:"required"`
 	LoadAllComments bool               `json:"load_all_comments,omitempty"`

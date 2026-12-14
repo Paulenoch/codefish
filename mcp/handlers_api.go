@@ -2,6 +2,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"net/http"
@@ -142,7 +143,16 @@ func (s *AppServer) listFeedsHandler(c *gin.Context) {
 		respondSuccess(c, gin.H{"reuseCached": true}, "复用推荐快照")
 		return
 	}
-	result, err := s.xiaohongshuService.ListFeeds(c.Request.Context())
+	mode := c.GetHeader("X-CodeFish-Feed-Mode")
+	// 未带模式的调用方仍然获取实时列表；登录文件缺失时不复用任何结果。
+	shared := scope != "" && (mode == "restore" || mode == "refresh")
+	var result *FeedsListResponse
+	var err error
+	if shared {
+		result, err = s.xiaohongshuService.readerFeeds(c.Request.Context(), scope, mode == "restore")
+	} else {
+		result, err = s.xiaohongshuService.ListFeeds(c.Request.Context())
+	}
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "LIST_FEEDS_FAILED",
 			"获取Feeds列表失败", err.Error())
@@ -150,7 +160,7 @@ func (s *AppServer) listFeedsHandler(c *gin.Context) {
 	}
 
 	// 加载过程中若登录文件发生变化，禁止把这批内容写入新会话。
-	if scope != "" && scope == feedCacheScope() {
+	if !shared && scope != "" && scope == feedCacheScope() {
 		result.CacheScope = scope
 	}
 	respondSuccess(c, result, "获取Feeds列表成功")
@@ -204,8 +214,12 @@ func (s *AppServer) getFeedDetailHandler(c *gin.Context) {
 	var result *FeedDetailResponse
 	var err error
 
+	ctx := c.Request.Context()
+	if c.GetHeader("X-CodeFish-Priority") == "prefetch" {
+		ctx = context.WithValue(ctx, prefetchKey{}, true)
+	}
 	if req.NoteOnly {
-		result, err = s.xiaohongshuService.GetFeedNote(c.Request.Context(), req.FeedID, req.XsecToken)
+		result, err = s.xiaohongshuService.GetFeedNote(ctx, req.FeedID, req.XsecToken, req.KnownComments != nil, req.ReusePage)
 	} else if req.CommentConfig != nil {
 		config := xiaohongshu.CommentLoadConfig{
 			ClickMoreReplies:    req.CommentConfig.ClickMoreReplies,
@@ -214,15 +228,28 @@ func (s *AppServer) getFeedDetailHandler(c *gin.Context) {
 			ScrollSpeed:         req.CommentConfig.ScrollSpeed,
 			ReusePage:           req.ReusePage,
 			ExpandCommentID:     req.ExpandCommentID,
+			KnownComments:       req.KnownComments,
 		}
-		result, err = s.xiaohongshuService.GetFeedDetailWithConfig(c.Request.Context(), req.FeedID, req.XsecToken, req.LoadAllComments, config)
+		result, err = s.xiaohongshuService.GetFeedDetailWithConfig(ctx, req.FeedID, req.XsecToken, req.LoadAllComments, config)
 	} else {
 		config := xiaohongshu.DefaultCommentLoadConfig()
 		config.ReusePage = req.ReusePage
 		config.ExpandCommentID = req.ExpandCommentID
-		result, err = s.xiaohongshuService.GetFeedDetailWithConfig(c.Request.Context(), req.FeedID, req.XsecToken, req.LoadAllComments, config)
+		config.KnownComments = req.KnownComments
+		result, err = s.xiaohongshuService.GetFeedDetailWithConfig(ctx, req.FeedID, req.XsecToken, req.LoadAllComments, config)
 	}
 
+	// 切换笔记时客户端会中断前一篇的请求。沿用代理日志中 499 的含义区分主动断开和服务端故障。
+	if ctx.Err() == context.Canceled {
+		logrus.Infof("客户端取消详情读取 noteId=%s", req.FeedID)
+		c.AbortWithStatus(499)
+		return
+	}
+	if err == errReadBusy {
+		logrus.Infof("跳过后台预取 noteId=%s cause=busy", req.FeedID)
+		respondSuccess(c, gin.H{"feed_id": req.FeedID, "skipped": true}, "浏览器忙")
+		return
+	}
 	if err != nil {
 		respondError(c, http.StatusInternalServerError, "GET_FEED_DETAIL_FAILED",
 			"获取Feed详情失败", err.Error())

@@ -61,6 +61,7 @@ import java.awt.event.MouseAdapter
 import java.awt.event.MouseEvent
 import javax.swing.DefaultListModel
 import javax.swing.AbstractAction
+import javax.swing.ImageIcon
 import javax.swing.JButton
 import javax.swing.JComponent
 import javax.swing.JList
@@ -181,7 +182,7 @@ private data class WebPlatform(val id: String, val title: String, val enabled: B
 @Serializable
 private data class WebCard(
     val id: String, val title: String, val author: String, val cover: Boolean, val summary: String?,
-    val liked: String?, val comments: String?, val collected: String?,
+    val liked: String?, val comments: String?, val collected: String?, val visited: Boolean, val saved: Boolean,
 )
 
 @Serializable
@@ -231,6 +232,10 @@ private class WebReader(
     private val client = browser.jbCefClient
     private val cef = browser.cefBrowser
     private val imageJobs = mutableMapOf<String, Job>()
+    // 只保留已校验的缩略图字节。JCEF 请求线程与 EDT 共用，访问键不带 CDN 地址或登录参数。
+    private val thumbnails = java.util.Collections.synchronizedMap(object : LinkedHashMap<String, ByteArray>(16, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, ByteArray>) = size > ReaderDiskCache.PREVIEW_LIMIT
+    })
     private var disposed = false
     private var ready = false
     private var revision = 0L
@@ -256,6 +261,18 @@ private class WebReader(
 
     init {
         val handler = object : JBCefLocalRequestHandler("https", HOST) {
+            /** 缩略图通过当前面板的内存资源读取，其他地址继续由原白名单处理。 */
+            override fun getResourceRequestHandler(browser: CefBrowser?, frame: CefFrame?, request: CefRequest?, isNavigation: Boolean, isDownload: Boolean, requestInitiator: String?, disableDefaultHandling: org.cef.misc.BoolRef?): org.cef.handler.CefResourceRequestHandler {
+                val url = request?.url.orEmpty()
+                val bytes = if (url.startsWith(THUMBNAIL_PREFIX)) thumbnails[url] else null
+                if (bytes == null) return super.getResourceRequestHandler(browser, frame, request, isNavigation, isDownload, requestInitiator, disableDefaultHandling)
+                disableDefaultHandling?.set(true)
+                return object : org.cef.handler.CefResourceRequestHandlerAdapter() {
+                    override fun getResourceHandler(browser: CefBrowser, frame: CefFrame, request: CefRequest): org.cef.handler.CefResourceHandler =
+                        JBCefStreamResourceHandler(bytes.inputStream(), "image/png", this@WebReader.browser, mapOf("Cache-Control" to "no-store"))
+                }
+            }
+
             override fun onBeforeBrowse(
                 browser: CefBrowser, frame: CefFrame, request: CefRequest, userGesture: Boolean, isRedirect: Boolean,
             ): Boolean = !frame.isMain || request.url != PAGE
@@ -315,6 +332,7 @@ private class WebReader(
         add(browser.component, BorderLayout.CENTER)
         addHierarchyListener { event ->
             if (event.changeFlags and HierarchyEvent.SHOWING_CHANGED.toLong() == 0L) return@addHierarchyListener
+            store.setReaderActive(isShowing && !covered)
             if (isShowing) {
                 if (!ready) timeout.restart() else {
                     execute("window.codefishVisible?.();")
@@ -331,6 +349,7 @@ private class WebReader(
         observation = store.observe { updated ->
             val id = updated.items.getOrNull(updated.index)?.id
             if (updated.sessionId != current.sessionId || updated.imageRevision != current.imageRevision) {
+                thumbnails.clear()
                 cancelImages()
                 mediaWanted = false
             } else if (id != shownNote) {
@@ -357,6 +376,7 @@ private class WebReader(
             ready = true
             timeout.stop()
             covered = false
+            store.setReaderActive(isShowing)
             workKey = ""
             publish()
             syncWork()
@@ -390,6 +410,16 @@ private class WebReader(
         when (action.type) {
             "cover", "uncover" -> {
                 covered = action.type == "cover"
+                store.setReaderActive(isShowing && !covered)
+                // 隐藏时不让图片请求占用网络，恢复后按当前视图重新订阅。
+                if (covered) {
+                    cancelImages("cover:")
+                    cancelImages("note:")
+                    cancelImages("inline:")
+                } else {
+                    execute("window.codefishVisible?.();")
+                    syncInlineImages()
+                }
                 lastInside = System.currentTimeMillis()
                 redraw.restart()
                 LOG.info("CodeFish 切换视图 view=$value covered=$covered")
@@ -398,6 +428,7 @@ private class WebReader(
             // DOM 更新后跨过一帧再上报，区别于 HTTP 和 Kotlin 状态就绪耗时。
             "painted" -> if (validSession && action.number != null) {
                 if (value == "list") LOG.info("CodeFish 推荐首帧 session=${live.sessionId} elapsedMs=${action.number}")
+                if (value == "preview" && validNote) LOG.info("CodeFish 笔记预览首帧 noteId=${item.id} elapsedMs=${action.number}")
                 if (value == "note" && validNote) LOG.info("CodeFish 正文首帧 noteId=${item.id} elapsedMs=${action.number}")
             }
             "home" -> store.home()
@@ -427,12 +458,12 @@ private class WebReader(
                 if (live.options.disguise) return showInline("full:$value:$index", pictures[index], live.sessionId, item.id)
                 PictureDialog(project, store, pictures, index).show()
             }
-            "media" -> if (validNote) {
+            "media" -> if (validNote && !covered) {
                 mediaWanted = value == "open" && isShowing
                 syncImages(if (mediaWanted) live.note?.images.orEmpty().mapIndexed { index, media -> index.toString() to media.thumbnailUrl }.toMap()
                     else emptyMap(), live.sessionId, item.id)
             }
-            "visible" -> if (validSession && isShowing) {
+            "visible" -> if (validSession && isShowing && !covered) {
                 store.setVisible(live.sessionId, action.keys)
                 val keys = action.keys.toSet()
                 val urls = if (live.options.loadImages) store.queue(live).filter { it.id in keys }
@@ -451,6 +482,7 @@ private class WebReader(
             "cancel" -> action.number?.let(store::cancelRequest)
             "restore" -> action.number?.let(store::restore)
             "save" -> if (validNote) store.toggleSaved()
+            "saveCard" -> if (validSession && action.note != null) store.toggleSaved(action.note)
             "saved" -> store.showSaved()
             "clearView" -> if (validSession) store.clearView()
             "clearHistory" -> store.clearHistory()
@@ -539,7 +571,7 @@ private class WebReader(
             Platforms.entries.map { WebPlatform(it.id, it.title, it.enabled, it.moreComments) }, Platforms.xiaohongshu.id,
             state.connection, state.depth, state.layout, !JBColor.isBright(), JBUI.scale(100) / 100f,
             state.options.loadImages, state.options.markdownStyle, state.imageRevision,
-            items.map { WebCard(it.id, it.title, it.author, it.coverUrl != null, store.summary(it), it.likedCount, it.commentCount, it.collectedCount) },
+            items.map { WebCard(it.id, it.title, it.author, it.coverUrl != null, store.summary(it), it.likedCount, it.commentCount, it.collectedCount, store.isVisited(it.key), store.isSaved(it.key)) },
             state.reading, selected?.id, items.indexOfFirst { it.key == selected?.key } + 1,
             history.firstOrNull { it.id == state.sessionId }?.visited ?: 0,
             note, store.isSaved(selected?.key), state.showComments,
@@ -627,14 +659,16 @@ private class WebReader(
             val jobKey = prefix + key
             if (jobKey in imageJobs) continue
             val generation = current.imageRevision
-            imageJobs[jobKey] = store.loadImageData(url, if (noteId == null) ImagePriority.COVER else ImagePriority.NOTE) { data ->
-                if (ready && !disposed && isShowing && sessionId == current.sessionId && generation == current.imageRevision &&
-                    (noteId == null || noteId == shownNote && (inline || mediaWanted))
-                ) {
-                    val payload = WebImage(sessionId, noteId, key, data, generation)
-                    execute("window.codefishImage?.(" + JSON.encodeToString(payload).scriptJson() + ");")
-                }
+            // 封面、正文和评论缩略图都走 JCEF 内存资源，每次只传递短地址。
+            val deliver: (ImageIcon?) -> Unit = deliver@{ icon ->
+                if (!ready || disposed || covered || !isShowing || sessionId != current.sessionId || generation != current.imageRevision) return@deliver
+                if (noteId != null && (noteId != shownNote || !inline && !mediaWanted)) return@deliver
+                val source = (icon as? ReaderThumbnail)?.let { (THUMBNAIL_PREFIX + it.resourceId).also { path -> thumbnails[path] = it.png } }
+                val payload = WebImage(sessionId, noteId, key, source, generation)
+                execute("window.codefishImage?.(" + JSON.encodeToString(payload).scriptJson() + ");")
             }
+            imageJobs[jobKey] = if (noteId == null) store.loadImage(url, COVER_SIZE, ImagePriority.COVER, deliver)
+                else store.loadThumbnail(url, deliver)
         }
     }
 
@@ -691,7 +725,7 @@ private class WebReader(
         val state = store.state.value
         val note = state.note ?: return
         val noteId = state.items.getOrNull(state.index)?.id ?: return
-        if (!ready || !isShowing) return
+        if (!ready || !isShowing || covered) return
         val comments = if (state.showComments) shownComments(state) else emptyMap()
         val urls = buildMap {
             for (text in listOf(note.title, note.content) + comments.values.map(Comment::content)) {
@@ -713,6 +747,7 @@ private class WebReader(
         redraw.stop()
         watcher.stop()
         observation.cancel()
+        thumbnails.clear()
         cancelImages()
         store.setVisible(current.sessionId, emptyList())
         store.cancelPrefetch()
@@ -728,6 +763,9 @@ private class WebReader(
         private const val VERSION = 1
         private const val HOST = "codefish.invalid"
         private const val PAGE = "https://$HOST/index.html"
+        private const val THUMBNAIL_PREFIX = "https://$HOST/thumbnails/"
+        // 列表封面高度 88 CSS 像素，保留双倍分辨率。
+        private const val COVER_SIZE = 176
         // 只给显式发送的截图预留内联传输空间，普通操作仍走原来的上限。
         private const val IMAGE_BUDGET = 4 * 1024 * 1024
         private const val MAX_IMAGES = 4
@@ -744,16 +782,16 @@ private class WebReader(
         private const val MAX_WORK_LINE = 160
         private const val MAX_WORK_TEXT = 500_000
         // 用户主动操作，视为仍在阅读
-        private val USER_ACTIONS = setOf("open", "next", "previous", "back", "home", "search", "filter", "refresh", "replies", "comments", "anchor")
+        private val USER_ACTIONS = setOf("open", "next", "previous", "back", "home", "search", "filter", "refresh", "saveCard", "replies", "comments", "anchor")
         private val EMOJI = Regex("""\[[^\[\]\s]{1,12}]""")
         private val ASSETS = Regex("""(?:src|href)="\./(assets/[\w.-]+\.(?:js|css))"""")
         private val HTTP_HEADERS = mapOf("Content-Security-Policy" to
-            "default-src 'none'; script-src 'self'; style-src 'self'; img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
             "X-Content-Type-Options" to "nosniff", "Referrer-Policy" to "no-referrer")
         private val ACTIONS = setOf(
             "ready", "home", "back", "refresh", "search", "filter", "open", "warmCard", "next", "previous", "retryNote", "comments",
             "moreComments", "replies", "visibleComments", "revealLoaded", "preview", "commentPicture", "media", "visible", "continueSummaries", "anchor", "layout", "depth",
-            "cancel", "restore", "save", "saved", "clearView", "clearHistory", "clearCaches", "settings", "copy", "platform", "permission", "cover", "uncover", "repaint", "painted",
+            "cancel", "restore", "save", "saveCard", "saved", "clearView", "clearHistory", "clearCaches", "settings", "copy", "platform", "permission", "cover", "uncover", "repaint", "painted",
             "codexOpen", "codexSelect", "codexNew", "codexOlder", "codexMore", "codexApp", "codexSend", "codexStop",
             "codexAnswer", "codexFiles", "codexContext", "codexFile", "codexSeen", "codexCancelQueue", "codexRename", "codexCopy",
             "agentCopy", "agentDiff",

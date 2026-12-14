@@ -10,7 +10,7 @@ type Kind = 'FEED' | 'SEARCH' | 'SAVED'
 type Mode = 'search' | 'filter' | 'find'
 type Depth = 'QUICK' | 'STANDARD' | 'DEEP'
 type Anchor = { key: string; offset: number; folds: string[]; media?: boolean | null }
-type Card = { id: string; title: string; author: string; cover: boolean; summary: string | null; liked?: string; comments?: string; collected?: string }
+type Card = { visited?: boolean; saved?: boolean; id: string; title: string; author: string; cover: boolean; summary: string | null; liked?: string; comments?: string; collected?: string }
 type Comment = { key: string; author: string; content: string; liked?: string; replyCount?: number; replyTo?: string; replies: Comment[]; moreReplies?: boolean; pictures?: number }
 type Note = { title: string; author: string; body: string; liked?: string; images: number; comments: Comment[]; loaded: number; total?: string; moreComments: boolean }
 type History = { id: number; kind: Kind; query: string; time: number; count: number; visited: number }
@@ -101,6 +101,9 @@ let readyAt = 0
 let openedAt = 0
 let lastState = emptyState
 const stateListeners = new Set<(state: State) => void>()
+// 封面只通知订阅这篇笔记的组件，避免每张图都触发整个应用和评论树重绘。
+const covers = new Map<string, string>()
+const coverListenersById = new Map<string, Set<() => void>>()
 const imageListeners = new Set<(image: ImageEvent) => void>()
 const visibleListeners = new Set<() => void>()
 const coverListeners = new Set<() => void>()
@@ -108,7 +111,7 @@ let lastWork: Work | null = null
 const workListeners = new Set<(work: Work | null) => void>()
 
 // 计算点击到正文首帧、页面就绪到列表首帧的耗时，避免把网络耗时当作显示耗时。
-function reportFrame(value: 'list' | 'note', session: number, start: number, note?: string | null) {
+function reportFrame(value: 'list' | 'preview' | 'note', session: number, start: number, note?: string | null) {
   requestAnimationFrame(() => requestAnimationFrame(() => {
     if (lastState.session !== session || (note && lastState.selected !== note)) return
     send({ type: 'painted', session, note, value, number: Math.round(performance.now() - start) })
@@ -130,10 +133,17 @@ window.codefishAttach = (dispatch: (raw: string) => void, token: string) => {
 }
 window.codefishState = (state: State) => {
   if (state.version !== 1 || state.revision <= lastState.revision) return
+  if (state.session !== lastState.session || state.imageRevision !== lastState.imageRevision) covers.clear()
   lastState = state
   stateListeners.forEach(listener => listener(state))
 }
-window.codefishImage = (image: ImageEvent) => imageListeners.forEach(listener => listener(image))
+window.codefishImage = (image: ImageEvent) => {
+  if (image.note !== null) return imageListeners.forEach(listener => listener(image))
+  if (image.session !== lastState.session || image.revision !== lastState.imageRevision) return
+  if (image.data) covers.set(image.key, image.data)
+  else covers.delete(image.key)
+  coverListenersById.get(image.key)?.forEach(listener => listener())
+}
 window.codefishVisible = () => visibleListeners.forEach(listener => listener())
 window.codefishWork = (work: Work | null) => {
   lastWork = work
@@ -170,6 +180,7 @@ const iconPaths: Record<string, string> = {
   local: 'M2 3h12v8H2zM6 14h4M8 11v3', shield: 'M8 1.5 2.8 4v3.4Q3 12 8 14.5q5-2.5 5.2-7.1V4Z',
   back: 'M10 3.5 5.5 8l4.5 4.5', history: 'M2.8 8a5.2 5.2 0 1 0 1.6-3.8M2.6 2.6v2.6h2.6M8 5.2V8l2 1.4',
   refresh: 'M13.2 8a5.2 5.2 0 1 1-1.6-3.8M13.4 2.6v2.6h-2.6', more: 'M3.5 8h.01M8 8h.01M12.5 8h.01',
+  bookmark: 'M4 2.5h8v11L8 11l-4 2.5z',
   slash: 'M2 2h12v12H2zM6 12l4-8',
   plus: 'M8 3v10M3 8h10', send: 'M8 12.8V3.4M4 7.2l4-4 4 4', stop: 'M4.5 4.5h7v7h-7z', code: 'M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5',
   prev: 'M9.5 4 5.5 8l4 4', next: 'M6.5 4l4 4-4 4', reader: 'M2 2.5h12v11H2zM5 2.5v11M8 6h3M8 9h2', file: 'M4 2.2h5l3 3v8.6H4zM9 2.2v3h3', image: 'M2.5 3.5h11v9h-11zM2.5 10.5l3-3 3 3 2-2 3 3',
@@ -264,6 +275,7 @@ function quietState(state: State): State {
   if (!state.disguise) return state
   return { ...state,
     cards: state.cards.map(card => ({ ...card, author: quietName(card.author),
+      summary: card.summary && quietText(card.summary).replace(/\[[^\[\]\s]{1,12}R\]/g, '').trim(),
       title: quietText(card.title).replace(/\[[^\[\]\s]{1,12}R\]/g, '').trim() })),
     note: state.note && { ...state.note, title: quietText(state.note.title), author: quietName(state.note.author),
       body: quietText(state.note.body), comments: state.note.comments.map(quietComment) } }
@@ -419,25 +431,61 @@ function Skeleton({ note = false }) {
   </div>
 }
 
+/** 列表与详情首图共用同一条内存地址，切换会话时重新读取快照。 */
+function useCover(id: string | null) {
+  const subscribe = React.useCallback((listener: () => void) => {
+    if (!id) return () => {}
+    const listeners = coverListenersById.get(id) ?? new Set<() => void>()
+    coverListenersById.set(id, listeners)
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+      if (!listeners.size) coverListenersById.delete(id)
+    }
+  }, [id])
+  return React.useSyncExternalStore(subscribe, () => id ? covers.get(id) : undefined)
+}
+
+/** 图片失败时保留原有留白，滚动和键盘焦点不随下载进度移动。 */
+function CardCover({ id }: { id: string }) {
+  const source = useCover(id)
+  const [failed, setFailed] = useState<string>()
+  return <span className="cover" aria-hidden="true">{source && source !== failed
+    ? <img src={source} alt="" draggable={false} decoding="async" onError={() => setFailed(source)} />
+    : <Glyph name="image" />}</span>
+}
+
 function useImages(state: State) {
   const [images, setImages] = useState<Record<string, string | null>>({})
   useLayoutEffect(() => {
     setImages({})
+    // 同一帧内到达的图集、评论图和表情只触发一次阅读器渲染。
+    let frame = 0
+    const pending = new Map<string, string | null>()
     const listener = (image: ImageEvent) => {
       if (image.session !== state.session || image.revision !== state.imageRevision) return
-      if (image.note !== null && image.note !== lastState.selected) return
-      const key = image.note === null ? `cover:${image.key}` : `note:${image.note}:${image.key}`
-      setImages(previous => {
-        if (previous[key] === image.data && key in previous) return previous
-        // 表情和评论图也在这里，上限留给一整屏评论；其余可以从 Kotlin 图片缓存取得。
-        const entries = Object.entries(previous).filter(([existing]) => existing !== key)
-        // 大图占内存多，只留最近几张
-        const large = entries.filter(([existing]) => existing.includes(':full:')).slice(0, -5).map(([existing]) => existing)
-        return Object.fromEntries([...entries.filter(([existing]) => !large.includes(existing)).slice(-299), [key, image.data]])
+      if (image.note !== lastState.selected) return
+      pending.set(`note:${image.note}:${image.key}`, image.data)
+      if (frame) return
+      frame = requestAnimationFrame(() => {
+        frame = 0
+        const batch = [...pending]
+        pending.clear()
+        setImages(previous => {
+          if (batch.every(([key, data]) => previous[key] === data)) return previous
+          const entries = new Map(Object.entries(previous))
+          for (const [key, data] of batch) {
+            entries.delete(key)
+            entries.set(key, data)
+          }
+          const originals = [...entries.keys()].filter(key => key.includes(':full:'))
+          for (const key of originals.slice(0, -6)) entries.delete(key)
+          return Object.fromEntries([...entries].slice(-300))
+        })
       })
     }
     imageListeners.add(listener)
-    return () => { imageListeners.delete(listener) }
+    return () => { imageListeners.delete(listener); cancelAnimationFrame(frame) }
   }, [state.session, state.imageRevision])
   return images
 }
@@ -469,8 +517,8 @@ function useScrollSave(save: () => void) {
   }
 }
 
-function Explore({ state, act, images, visible, flush }: {
-  state: State; act: Send; images: Record<string, string | null>; visible: boolean; flush: React.MutableRefObject<() => void>
+function Explore({ state, act, visible, flush }: {
+  state: State; act: Send; visible: boolean; flush: React.MutableRefObject<() => void>
 }) {
   const panel = useRef<HTMLElement>(null)
   const selectedFocus = useRef(false)
@@ -521,12 +569,36 @@ function Explore({ state, act, images, visible, flush }: {
         else intersects.delete(key)
       }
       publish()
-    }, { root })
+    // 向上下各多看一行，只提前准备封面。正文仍需悬停或空闲预算。
+    }, { root, rootMargin: '100px 0px' })
     rows.forEach(row => observer.observe(row))
     visibleListeners.add(publish)
     if (!rows.length) publish()
     return () => { observer.disconnect(); visibleListeners.delete(publish) }
   }, [state.session, visible, cardIds, state.imageRevision, state.autoImages])
+
+  // 两种外观共用一列阅读列表，保留键盘导航、滚动锚点和各自的提示文案。
+  const cards = <div className="cards">{state.cards.map(card => {
+    const saveLabel = state.disguise ? card.saved ? 'Unstar' : 'Star' : card.saved ? '取消收藏' : '收藏'
+    const counts = state.disguise ? card.liked : [card.liked && `${card.liked} 赞`, card.comments && `${card.comments} 评论`,
+      card.collected && `${card.collected} 收藏`].filter(Boolean).join(' · ')
+    const summary = card.summary?.trim()
+    return <div className="card-row" key={card.id} data-spot={card.id} data-read={card.visited || undefined}>
+      <button type="button" className="card" data-card={card.id} aria-current={state.selected === card.id || undefined}
+        onMouseEnter={() => warmCard(card.id)} onMouseLeave={stopHover}
+        onFocus={event => { if (event.currentTarget.matches(':focus-visible')) warmCard(card.id) }} onBlur={stopHover}
+        onClick={() => { stopHover(); selectedFocus.current = true; act('open', { note: card.id }) }}>
+        <span className="card-copy">
+          <strong>{card.title || (state.disguise ? 'Untitled' : '无标题')}</strong>
+          {summary && summary !== card.title && <span className="summary">{summary}</span>}
+          <span className="byline"><span>{card.author}</span>{counts && <span>{counts}</span>}</span>
+        </span>
+        {state.autoImages && card.cover && <CardCover id={card.id} />}
+      </button>
+      <button type="button" className="card-save" aria-pressed={!!card.saved} title={saveLabel} aria-label={saveLabel}
+        onClick={() => { stopHover(); act('saveCard', { note: card.id }) }}><Glyph name="bookmark" /></button>
+    </div>
+  })}</div>
 
   if (state.disguise) return <section ref={panel} className="scroll explore" hidden={!visible} onScroll={onScroll} tabIndex={0} aria-label="Sessions">
     <div className="list-head"><span>{state.kind === 'SEARCH' ? `Results for “${state.query}”` : state.kind === 'SAVED' ? 'Starred' : 'Recent'}</span>
@@ -538,15 +610,8 @@ function Explore({ state, act, images, visible, flush }: {
     {state.listFailed && <div className="notice" role="status">{quietStatus(state.listStatus)}
       <button type="button" className="text-button" onClick={() => act('refresh')}>Retry</button></div>}
     {!state.cards.length && state.listRequest === null && !state.listFailed && <div className="empty">No sessions</div>}
-    <div className="cards">{state.cards.map(card => <button type="button" className="card" key={card.id}
-      data-card={card.id} data-spot={card.id} aria-current={state.selected === card.id ? 'true' : undefined}
-      onMouseEnter={() => warmCard(card.id)} onMouseLeave={stopHover}
-      onFocus={event => { if (event.currentTarget.matches(':focus-visible')) warmCard(card.id) }} onBlur={stopHover}
-      onClick={() => { stopHover(); selectedFocus.current = true; act('open', { note: card.id }) }}>
-      <span className="cover">{images[`cover:${card.id}`] ? <img src={images[`cover:${card.id}`]!} alt="" draggable={false} /> : <Glyph name="image" />}</span>
-      <span className="card-copy"><strong>{card.title || 'Untitled'}</strong>
-        <span className="byline">{[card.author, card.liked].filter(Boolean).join(' · ')}</span></span>
-    </button>)}</div>
+    {!state.cards.length && state.listRequest !== null && <Skeleton />}
+    {cards}
   </section>
 
   const title = state.kind === 'FEED' ? '发现' : state.kind === 'SEARCH' ? '搜索结果' : '本地收藏'
@@ -571,23 +636,7 @@ function Explore({ state, act, images, visible, flush }: {
       {state.filter ? '当前列表里没有匹配项' : state.kind === 'SEARCH' ? '没有找到相关笔记'
         : state.kind === 'SAVED' ? '还没有本地收藏' : '暂时没有推荐'}
     </div>}
-    <div className="cards">{state.cards.map(card => <button type="button" className="card" key={card.id}
-      data-card={card.id} data-spot={card.id} aria-current={state.selected === card.id ? 'true' : undefined}
-      onMouseEnter={() => warmCard(card.id)} onMouseLeave={stopHover}
-      onFocus={event => { if (event.currentTarget.matches(':focus-visible')) warmCard(card.id) }} onBlur={stopHover}
-      onClick={() => { stopHover(); selectedFocus.current = true; act('open', { note: card.id }) }}>
-      <span className="cover">
-        {images[`cover:${card.id}`] ? <img src={images[`cover:${card.id}`]!} alt="" draggable={false} />
-          : <span aria-hidden="true" className="cover-mark">▧</span>}
-      </span>
-      <span className="card-copy"><strong>{card.title}</strong>
-        <span className={`summary ${!card.summary ? 'placeholder' : ''}`}>
-          {card.summary ?? (state.summary === card.id ? '正在加载摘要…' : '暂无正文摘要 · 点击查看')}
-        </span>
-        <span className="byline">{[card.author, card.liked && `${card.liked} 赞`,
-          card.comments && `${card.comments} 评论`, card.collected && `${card.collected} 收藏`].filter(Boolean).join(' · ')}</span>
-      </span>
-    </button>)}</div>
+    {cards}
   </section>
 }
 
@@ -627,8 +676,8 @@ function matchIn(comment: Comment, query: string) {
   return [comment.author, comment.content, comment.replyTo].some(value => value?.toLocaleLowerCase().includes(query.toLocaleLowerCase()))
 }
 
-function Reader({ state, act, visible, images, find, findStep, setMatches, toggleMedia, flush }: {
-  state: State; act: Send; visible: boolean; images: Record<string, string | null>; find: string; findStep: number;
+function Reader({ state, act, visible, find, findStep, setMatches, toggleMedia, flush }: {
+  state: State; act: Send; visible: boolean; find: string; findStep: number;
   setMatches: (value: Matches) => void;
   toggleMedia: React.MutableRefObject<() => void>; flush: React.MutableRefObject<() => void>;
 }) {
@@ -637,6 +686,16 @@ function Reader({ state, act, visible, images, find, findStep, setMatches, toggl
   const [media, setMedia] = useState(false)
   const canRender = visible && !!state.note
   const shown = state.note
+  const images = useImages(state)
+  const cover = useCover(visible && state.autoImages ? state.selected : null)
+  const card = state.cards.find(item => item.id === state.selected)
+  // 预览只使用列表已有的内容，独立计时，不提前结束正文首帧统计。
+  const preview = !shown && state.noteRequest !== null && card
+  useLayoutEffect(() => {
+    if (!visible || !state.reading || !preview || !openedAt) return
+    if (panel.current) panel.current.scrollTop = 0
+    reportFrame('preview', state.session, openedAt, state.selected)
+  }, [visible, state.reading, state.session, state.selected, state.noteRequest])
   useLayoutEffect(() => {
     if (canRender && state.reading && openedAt) {
       reportFrame('note', state.session, openedAt, state.selected)
@@ -646,7 +705,7 @@ function Reader({ state, act, visible, images, find, findStep, setMatches, toggl
   // 详情首图还在路上时沿用这篇的封面，实际缩略图返回后替换。
   function notePicture(index: number) {
     const picture = images[`note:${state.selected}:${index}`]
-    return picture === undefined && index === 0 && state.autoImages ? images[`cover:${state.selected}`] : picture
+    return picture === undefined && index === 0 && state.autoImages ? cover : picture
   }
   const emoji = (name: string) => {
     const source = images[`note:${state.selected}:e:${name}`]
@@ -726,7 +785,8 @@ function Reader({ state, act, visible, images, find, findStep, setMatches, toggl
     }
     const observer = new IntersectionObserver(entries => {
       if (entries.some(entry => entry.isIntersecting)) request()
-    }, { root, rootMargin: '0px 0px 400px 0px' })
+    // 首次显示时只在确实露出末尾时续读，给下一篇预取留出时间。滚动时仍提前七条加载。
+    }, { root })
     observer.observe(end)
     const rows = root?.querySelectorAll<HTMLElement>('[data-spot^="comment-"]')
     // 按已显示评论定位，避免长回复和图片使固定像素距离过迟。
@@ -786,13 +846,17 @@ function Reader({ state, act, visible, images, find, findStep, setMatches, toggl
     save(next)
   }
 
+  const previewContent = preview && <div className="note-preview" aria-busy="true">
+    {cover && <span className="cover"><img src={cover} alt="" /></span>}
+    <div>{preview.summary && preview.summary !== preview.title && <p>{preview.summary}</p>}
+      <span className="hint">{[preview.author, preview.liked].filter(Boolean).join(' · ')}</span></div>
+  </div>
   if (state.disguise) {
-    const card = state.cards.find(item => item.id === state.selected)
     const heading = shown?.title || card?.title
     return <section className="scroll reader" hidden={!visible} ref={panel} tabIndex={0} onScroll={onScroll} aria-label="Conversation">
       <div className="reader-flow">
         {heading && <div className="user-message spaced" data-spot="post">{rich(heading, find, emoji)}<CopyText text={heading} /></div>}
-        {!shown && state.noteRequest !== null && <Working label="Thinking" />}
+        {!shown && state.noteRequest !== null && <>{previewContent}<Working label="Thinking" /></>}
         {!shown && state.noteFailed && <div className="notice" role="status">{quietStatus(state.noteStatus)}
           <button type="button" className="text-button" onClick={() => act('retryNote')}>Retry</button></div>}
         {!shown && !state.noteFailed && state.noteRequest === null && <div className="empty">Select a session</div>}
@@ -858,7 +922,8 @@ function Reader({ state, act, visible, images, find, findStep, setMatches, toggl
 
   return <section className="scroll reader" hidden={!visible} ref={panel} tabIndex={0} onScroll={onScroll} aria-label="笔记阅读器">
     {!shown && state.noteRequest !== null && <div className="reader-loading">
-      <div role="status" className="load-label"><span className="spinner" />{state.noteStatus}</div><Skeleton note />
+      {preview && <article className="post"><h1>{preview.title}</h1>{previewContent}</article>}
+      <div role="status" className="load-label"><span className="spinner" />{state.noteStatus}</div>{!preview && <Skeleton note />}
     </div>}
     {!shown && state.noteFailed && <div className="notice" role="status">{state.noteStatus}
       <button type="button" className="text-button" onClick={() => act('retryNote')}>重试详情</button>
@@ -2332,7 +2397,6 @@ function App() {
   const media = useRef(() => {})
   const flushList = useRef(() => {})
   const flushNote = useRef(() => {})
-  const images = useImages(state)
   const [screen, setScreen] = useState<Screen>('feed')
   // 按老板键进来的才能按 Esc 回去，自己打开 Claude 时按 Esc 不会露出帖子
   const [hiding, setHiding] = useState(false)
@@ -2428,7 +2492,7 @@ function App() {
     {state.disguise ? <ClaudeHeader state={state} act={act} openHistory={() => setHistory(true)} cover={() => cover(true)} nav={nav} />
       : <Header state={state} act={act} openHistory={() => setHistory(true)} nav={nav} />}
     <main className={`main ${state.layout.toLowerCase()}`} ref={panel} style={{ '--split': `${divider}%` } as React.CSSProperties}>
-      <Explore state={state} act={act} visible={exploreShown} images={images} flush={flushList} />
+      <Explore state={state} act={act} visible={exploreShown} flush={flushList} />
       {split && <div className="divider" role="separator" tabIndex={0} aria-label="调整分栏比例"
         aria-valuemin={18} aria-valuemax={72} aria-valuenow={divider}
         onKeyDown={event => {
@@ -2445,7 +2509,7 @@ function App() {
           const ratio = horizontal ? (event.clientX - rectangle.left) / rectangle.width : (event.clientY - rectangle.top) / rectangle.height
           setDivider(Math.min(72, Math.max(18, Math.round(ratio * 100))))
         }} />}
-      <Reader state={state} act={act} visible={readerShown} images={images} find={find} findStep={findStep}
+      <Reader state={state} act={act} visible={readerShown} find={find} findStep={findStep}
         setMatches={setMatches} toggleMedia={media} flush={flushNote} />
     </main>
     <Composer state={state} act={act} mode={mode} setMode={setMode} inputRef={input} onFind={onFind} find={find}

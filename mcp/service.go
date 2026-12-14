@@ -4,8 +4,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -23,23 +25,29 @@ import (
 type XiaohongshuService struct {
 	logins loginSessions
 	reads  readPool
+	// 只缓存当前登录会话的一批推荐。串行检查缺失，命中时不排队等浏览器。
+	latest   atomic.Pointer[FeedsListResponse]
+	listGate chan struct{}
 }
 
 const (
 	// readPageLimit 只读标签页上限：当前笔记、预加载的两篇和上一篇。
 	readPageLimit = 4
-	// readIdleTimeout 空闲多久后关闭只读浏览器，释放内存。
+	// 与插件的推荐快照寿命一致，跨项目复用不会延长有效期。
+	feedLifetime = 15 * time.Minute
+	// 沿用原空闲上限先释放多余页面，只保留最近一页再等一个缓存周期。
 	readIdleTimeout = 10 * time.Minute
 )
 
 // readPool 让推荐、搜索和详情共用一个浏览器，省去每次冷启动和重复下载静态资源。
 // 同一时刻只处理一个请求，避免并发访问平台。
 type readPool struct {
-	sem     chan struct{}
-	browser *headless_browser.Browser
-	cookies string      // 启动时的登录文件版本
-	pages   []*readPage // 最近使用的排在末尾
-	idle    *time.Timer
+	sem      chan struct{}
+	browser  *headless_browser.Browser
+	cookies  string      // 启动时的登录文件版本
+	pages    []*readPage // 最近使用的排在末尾
+	idle     *time.Timer
+	lastRead time.Time
 }
 
 // readPage 是池里的一个标签页，feedID 为空表示没有停留在某篇笔记上。
@@ -48,15 +56,64 @@ type readPage struct {
 	feedID string
 }
 
-// run 取一个标签页执行读取。feedID 非空时优先取仍停留在该笔记的标签页。
-func (p *readPool) run(ctx context.Context, feedID string, read func(page *rod.Page) error) error {
+// 后台预取只在浏览器空闲时执行，忙时直接让出，避免占用前台队列。
+type prefetchKey struct{}
+
+var errReadBusy = errors.New("只读浏览器忙")
+
+// warm 与前台使用同一把锁，预热失败时仍允许后续读取重新启动浏览器。
+func (p *readPool) warm() {
 	select {
 	case p.sem <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+		defer func() { <-p.sem }()
+	default:
+		return
+	}
+	if p.browser != nil {
+		return
+	}
+	defer func() {
+		if recover() != nil {
+			p.close()
+			logrus.Warn("只读浏览器预热失败，首次读取时重试")
+		}
+	}()
+	started := time.Now()
+	p.cookies = cookieVersion()
+	p.browser = newBrowser()
+	p.take("")
+	p.scheduleIdle()
+	logrus.Infof("只读浏览器空白页已就绪 elapsedMs=%d", time.Since(started).Milliseconds())
+}
+
+// 每轮读取或预热完成后重新计算空闲期。
+func (p *readPool) scheduleIdle() {
+	p.lastRead = time.Now()
+	p.idle = time.AfterFunc(readIdleTimeout, p.closeIdle)
+}
+
+// run 取一个标签页执行读取。feedID 非空时优先取仍停留在该笔记的标签页。
+func (p *readPool) run(ctx context.Context, feedID string, read func(page *rod.Page) error) (err error) {
+	started := time.Now()
+	if ctx.Value(prefetchKey{}) == true {
+		select {
+		case p.sem <- struct{}{}:
+		default:
+			return errReadBusy
+		}
+	} else {
+		select {
+		case p.sem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	defer func() { <-p.sem }()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	acquired := time.Now()
 	if p.idle != nil {
 		p.idle.Stop()
 	}
@@ -64,15 +121,24 @@ func (p *readPool) run(ctx context.Context, feedID string, read func(page *rod.P
 		logrus.Info("登录状态变化或浏览器已退出，重启只读浏览器")
 		p.close()
 	}
-	if p.browser == nil {
+	cold := p.browser == nil
+	if cold {
 		version := cookieVersion()
 		p.browser = newBrowser()
 		p.cookies = version
 	}
-	defer func() { p.idle = time.AfterFunc(readIdleTimeout, p.closeIdle) }()
+	defer p.scheduleIdle()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// rod 的 Must 系列用 panic 报错：请求取消时标签页还能用，其余情况浏览器状态不可信，直接关掉。
 	defer func() {
 		if r := recover(); r != nil {
+			// rod 的 Must 调用在客户端取消时也可能抛出错误，只拦截与请求取消一致的错误。
+			if cause, ok := r.(error); ok && ctx.Err() != nil && errors.Is(cause, ctx.Err()) {
+				err = ctx.Err()
+				return
+			}
 			if ctx.Err() == nil {
 				p.close()
 			}
@@ -81,11 +147,19 @@ func (p *readPool) run(ctx context.Context, feedID string, read func(page *rod.P
 	}()
 
 	slot := p.take(feedID)
-	slot.feedID = "" // 读取成功后才重新标记
+	reused := feedID != "" && slot.feedID == feedID
+	// 取消同一篇的评论等待时仍可复用；切换笔记则必须等导航成功再标记。
+	if !reused {
+		slot.feedID = ""
+	}
 	// 后台标签页不渲染，滚动和点击会一直等不到响应，先切到前台
 	if _, err := slot.page.Context(ctx).Activate(); err != nil {
 		return err
 	}
+	ready := time.Now()
+	defer func() {
+		logrus.Infof("只读请求 noteId=%s cold=%t reused=%t queueMs=%d setupMs=%d readMs=%d canceled=%t", feedID, cold, reused, acquired.Sub(started).Milliseconds(), ready.Sub(acquired).Milliseconds(), time.Since(ready).Milliseconds(), ctx.Err() != nil)
+	}()
 	if err := read(slot.page); err != nil {
 		return err
 	}
@@ -93,11 +167,15 @@ func (p *readPool) run(ctx context.Context, feedID string, read func(page *rod.P
 	return nil
 }
 
-// take 选出标签页并移到末尾：命中同一篇、新开一个、或复用最久没用的。
+// take 优先复用同一篇，其次复用空白页或列表页，省去打开第一篇时新建标签页的等待。
 func (p *readPool) take(feedID string) *readPage {
 	index := -1
 	for i, slot := range p.pages {
-		if feedID != "" && slot.feedID == feedID {
+		if slot.feedID == feedID {
+			index = i
+			break
+		}
+		if slot.feedID == "" {
 			index = i
 		}
 	}
@@ -138,13 +216,32 @@ func (p *readPool) close() {
 	b.Close()
 }
 
-// closeIdle 空闲到期时关闭浏览器，有请求在跑就跳过，由该请求重新计时。
+// closeIdle 空闲时分两步释放页面和浏览器，有请求在跑时由该请求重新计时。
 func (p *readPool) closeIdle() {
 	select {
 	case p.sem <- struct{}{}:
 		defer func() { <-p.sem }()
-		logrus.Info("只读浏览器空闲，关闭")
-		p.close()
+		// 旧计时器可能在新请求完成后才抢到通道，按最近一次请求重新判断。
+		idle := time.Since(p.lastRead)
+		if p.browser == nil || idle < readIdleTimeout {
+			return
+		}
+		if idle >= readIdleTimeout+feedLifetime || p.cookies != cookieVersion() {
+			logrus.Info("只读浏览器空闲或登录变化，关闭")
+			p.close()
+			return
+		}
+		for len(p.pages) > 1 {
+			if err := p.pages[0].page.Timeout(3 * time.Second).Close(); err != nil {
+				logrus.Warnf("回收空闲页面失败，关闭浏览器: %v", err)
+				p.close()
+				return
+			}
+			p.pages[0] = nil
+			p.pages = p.pages[1:]
+		}
+		logrus.Infof("已回收空闲页面 remaining=%d", len(p.pages))
+		p.idle = time.AfterFunc(readIdleTimeout+feedLifetime-idle, p.closeIdle)
 	default:
 	}
 }
@@ -160,7 +257,7 @@ func cookieVersion() string {
 
 // NewXiaohongshuService 创建小红书服务实例
 func NewXiaohongshuService() *XiaohongshuService {
-	return &XiaohongshuService{reads: readPool{sem: make(chan struct{}, 1)}}
+	return &XiaohongshuService{reads: readPool{sem: make(chan struct{}, 1)}, listGate: make(chan struct{}, 1)}
 }
 
 // PublishRequest 发布请求
@@ -223,6 +320,7 @@ type PublishVideoResponse struct {
 
 // FeedsListResponse Feeds列表响应
 type FeedsListResponse struct {
+	CreatedAt  int64              `json:"createdAt,omitempty"`
 	CacheScope string             `json:"cacheScope,omitempty"`
 	Feeds      []xiaohongshu.Feed `json:"feeds"`
 	Count      int                `json:"count"`
@@ -239,7 +337,11 @@ type UserProfileResponse struct {
 func (s *XiaohongshuService) DeleteCookies(ctx context.Context) error {
 	cookiePath := cookies.GetCookiesFilePath()
 	cookieLoader := cookies.NewLoadCookie(cookiePath)
-	return cookieLoader.DeleteCookies()
+	if err := cookieLoader.DeleteCookies(); err != nil {
+		return err
+	}
+	s.latest.Store(nil)
+	return nil
 }
 
 // CheckLoginStatus 检查登录状态
@@ -508,6 +610,66 @@ func (s *XiaohongshuService) publishVideo(ctx context.Context, content xiaohongs
 	return action.PublishVideo(ctx, content)
 }
 
+// readerFeeds 仅供显式支持缓存的 Reader 使用。手动刷新跳过旧值，旧客户端仍按原协议读取。
+func (s *XiaohongshuService) readerFeeds(ctx context.Context, scope string, restore bool) (*FeedsListResponse, error) {
+	started := time.Now()
+	cached := func() *FeedsListResponse {
+		v := s.latest.Load()
+		if v == nil || v.CacheScope != scope {
+			return nil
+		}
+		age := time.Since(time.UnixMilli(v.CreatedAt))
+		if age < 0 || age >= feedLifetime {
+			s.latest.CompareAndSwap(v, nil)
+			return nil
+		}
+		// 同时发出的刷新只取一次，后来的主动刷新仍然请求上游。
+		if restore || v.CreatedAt > started.UnixMilli() {
+			return v
+		}
+		return nil
+	}
+	if v := cached(); v != nil {
+		logrus.Infof("命中推荐缓存 count=%d", v.Count)
+		return v, nil
+	}
+	select {
+	case s.listGate <- struct{}{}:
+		defer func() { <-s.listGate }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if scope != feedCacheScope() {
+		return nil, fmt.Errorf("推荐加载前登录状态已变化，请刷新")
+	}
+	if v := cached(); v != nil {
+		logrus.Infof("合并推荐请求 count=%d", v.Count)
+		return v, nil
+	}
+	v, err := s.ListFeeds(ctx)
+	if err != nil {
+		// 刷新失败时不再把之前的推荐交给新项目，原项目保留可见列表。
+		s.latest.Store(nil)
+		return nil, err
+	}
+	if scope != feedCacheScope() {
+		return nil, fmt.Errorf("推荐加载期间登录状态已变化，请刷新")
+	}
+	if len(v.Feeds) > 0 {
+		v.CacheScope, v.CreatedAt = scope, time.Now().UnixMilli()
+		s.latest.Store(v)
+		// 定时只捕获版本号，避免长期保留被后续刷新替换的内容。
+		created := v.CreatedAt
+		time.AfterFunc(feedLifetime, func() {
+			if current := s.latest.Load(); current != nil && current.CreatedAt == created {
+				s.latest.CompareAndSwap(current, nil)
+			}
+		})
+		logrus.Infof("更新推荐缓存 count=%d elapsedMs=%d", v.Count, time.Since(started).Milliseconds())
+	}
+	return v, nil
+}
+
 // ListFeeds 获取Feeds列表
 func (s *XiaohongshuService) ListFeeds(ctx context.Context) (*FeedsListResponse, error) {
 	var feeds []xiaohongshu.Feed
@@ -551,17 +713,21 @@ func (s *XiaohongshuService) GetFeedDetail(ctx context.Context, feedID, xsecToke
 	return s.GetFeedDetailWithConfig(ctx, feedID, xsecToken, loadAllComments, xiaohongshu.DefaultCommentLoadConfig())
 }
 
-// GetFeedNote 只获取笔记正文，标签页留在该笔记上供后续读取评论。
-func (s *XiaohongshuService) GetFeedNote(ctx context.Context, feedID, xsecToken string) (*FeedDetailResponse, error) {
+// GetFeedNote 先返回正文。新版 Reader 允许携带已就绪的评论，无需额外等待。
+func (s *XiaohongshuService) GetFeedNote(ctx context.Context, feedID, xsecToken string, includeReady, reuse bool) (*FeedDetailResponse, error) {
+	var maxAge time.Duration
+	if reuse {
+		maxAge = feedLifetime
+	}
 	var result *xiaohongshu.FeedDetailResponse
 	err := s.reads.run(ctx, feedID, func(page *rod.Page) (err error) {
-		result, err = xiaohongshu.NewFeedDetailAction(page).GetFeedNote(ctx, feedID, xsecToken)
+		result, err = xiaohongshu.NewFeedDetailAction(page).GetFeedNote(ctx, feedID, xsecToken, includeReady, maxAge)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &FeedDetailResponse{FeedID: feedID, Data: result, CommentsPending: true}, nil
+	return &FeedDetailResponse{FeedID: feedID, Data: result, CommentsPending: result.Comments.List == nil}, nil
 }
 
 // GetFeedDetailWithConfig 使用配置获取Feed详情

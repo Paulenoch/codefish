@@ -30,7 +30,8 @@ func (f *FeedsListAction) GetFeedsList(ctx context.Context) ([]Feed, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := page.Navigate("https://www.xiaohongshu.com"); err != nil {
+	// 与登录和导航入口一致，直接进入发现页，省去站点根路径跳转。
+	if err := page.Navigate("https://www.xiaohongshu.com/explore"); err != nil {
 		return nil, err
 	}
 	navigated := time.Since(started)

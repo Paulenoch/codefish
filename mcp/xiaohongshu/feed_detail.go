@@ -46,6 +46,8 @@ type CommentLoadConfig struct {
 	ReusePage bool
 	// ExpandCommentID 非空时，展开一次该一级评论的回复。
 	ExpandCommentID string
+	// 仅增量请求提供本地已有的一级评论 ID 和已加载的回复数。
+	KnownComments map[string]int
 }
 
 // 未显式指定时的默认值。
@@ -104,10 +106,14 @@ func (f *FeedDetailAction) GetFeedDetailWithConfig(ctx context.Context, feedID, 
 	config = config.normalize()
 
 	page := f.page.Context(ctx).Timeout(10 * time.Minute)
+	defer page.CancelTimeout()
 	if config.ReusePage && feedNoteReady(page, feedID) {
 		logrus.Infof("复用已打开的详情页: %s", feedID)
 		// 首批评论数据到了就能读，不必等图片和视频下载完
-		if !waitFirstComments(ctx, page, feedID) {
+		if !waitFirstComments(ctx, page, feedID, loadAllComments) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			waitFeedPageReady(page)
 		}
 		// 同一页只读取已经到达的首批评论，不重复等待导航。滚动、展开回复仍沿用原节奏。
@@ -123,10 +129,20 @@ func (f *FeedDetailAction) GetFeedDetailWithConfig(ctx context.Context, feedID, 
 	// 使用retry-go处理页面导航和DOM稳定等待
 	err := retry.Do(
 		func() error {
-			page.MustNavigate(url)
+			if err := page.Navigate(url); err != nil {
+				return err
+			}
+			// 续读时旧页可能已回收，首批评论就绪即可继续，避免等待所有媒体。
+			if config.ReusePage && waitFirstComments(ctx, page, feedID, loadAllComments) {
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			waitFeedPageReady(page)
 			return nil
 		},
+		retry.Context(ctx),
 		retry.Attempts(3),
 		retry.Delay(500*time.Millisecond),
 		retry.MaxJitter(1000*time.Millisecond),
@@ -138,31 +154,60 @@ func (f *FeedDetailAction) GetFeedDetailWithConfig(ctx context.Context, feedID, 
 		logrus.Errorf("页面导航失败: %v", err)
 		return nil, err
 	}
-	humanize.Delay(ctx, humanize.AfterNavigate)
+	if !config.ReusePage {
+		humanize.Delay(ctx, humanize.AfterNavigate)
+	}
 	return f.readOpenedFeed(ctx, page, feedID, loadAllComments, config)
 }
 
-// waitFirstComments 等首批评论写入页面数据，超时返回 false，由调用方改等整页加载。
-func waitFirstComments(ctx context.Context, page *rod.Page, feedID string) bool {
+// 续读时容器一出现就交给滚动逻辑。仅取首批时，滚到已挂载的评论区触发懒加载，仍要等数据就绪。
+func waitFirstComments(ctx context.Context, page *rod.Page, feedID string, willScroll bool) bool {
+	started := time.Now()
+	positioned := false
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline) && ctx.Err() == nil; {
-		res, err := page.Eval(`(id) => {
-			const comments = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id]?.comments;
-			return !!comments && (comments.firstRequestFinish === true || comments.list?.length > 0);
-		}`, feedID)
-		if err == nil && res.Value.Bool() {
-			return true
+		res, err := page.Eval(`(id, positioned) => {
+			const detail = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
+			if (detail?.note?.noteId !== id) return "";
+			const comments = detail?.comments;
+			if (comments?.firstRequestFinish === true || comments?.list?.length > 0) return "ready";
+			return !positioned && document.querySelector(".comments-container") ? "container" : "";
+		}`, feedID, positioned)
+		if err == nil {
+			switch res.Value.Str() {
+			case "ready":
+				logrus.Infof("首批评论就绪 noteId=%s elapsedMs=%d", feedID, time.Since(started).Milliseconds())
+				return true
+			case "container":
+				if willScroll {
+					return true
+				}
+				positioned = true
+				if el, err := page.Timeout(2 * time.Second).Element(".comments-container"); err == nil {
+					_ = el.ScrollIntoView()
+				}
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(100 * time.Millisecond):
+		}
 	}
 	return false
 }
 
 // feedNoteState 读取页面里指定笔记的正文数据，尚未就绪时返回空串。
-func feedNoteState(page *rod.Page, feedID string) (string, error) {
-	res, err := page.Eval(`(id) => {
-		const note = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id]?.note;
-		return note?.noteId ? JSON.stringify(note) : "";
-	}`, feedID)
+func feedNoteState(page *rod.Page, feedID string, includeReady bool, maxAge time.Duration) (string, error) {
+	res, err := page.Eval(`(id, includeReady, maxAge) => {
+		// 只允许复用仍停在目标笔记的近期文档，不能取页面中残留的其他笔记。
+		if (maxAge > 0 && (performance.now() >= maxAge || location.pathname !== "/explore/" + id)) return "";
+		const entry = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
+		if (entry?.note?.noteId !== id) return "";
+		// 与 waitFirstComments 一致，非空时直接使用，空列表必须确认加载完成。
+		const ready = includeReady && Array.isArray(entry.comments?.list) &&
+			(entry.comments.firstRequestFinish === true || entry.comments.list.length > 0);
+		return JSON.stringify({note: entry.note, comments: ready ? entry.comments : null});
+	}`, feedID, includeReady, maxAge.Milliseconds())
 	if err != nil {
 		return "", err
 	}
@@ -171,28 +216,52 @@ func feedNoteState(page *rod.Page, feedID string) (string, error) {
 
 // feedNoteReady 判断页面当前是否已有该笔记的正文数据。
 func feedNoteReady(page *rod.Page, feedID string) bool {
-	state, err := feedNoteState(page, feedID)
-	return err == nil && state != ""
+	// 频繁检查只返回布尔值，不把整篇笔记、图集和视频元数据传回 Go。
+	res, err := page.Eval(`id => window.__INITIAL_STATE__?.note?.noteDetailMap?.[id]?.note?.noteId === id`, feedID)
+	return err == nil && res.Value.Bool()
 }
 
 // GetFeedNote 打开笔记，正文数据一出现就返回，不等图片、评论等其余内容。
-func (f *FeedDetailAction) GetFeedNote(ctx context.Context, feedID, xsecToken string) (*FeedDetailResponse, error) {
+func (f *FeedDetailAction) GetFeedNote(ctx context.Context, feedID, xsecToken string, includeReady bool, maxAge time.Duration) (*FeedDetailResponse, error) {
 	page := f.page.Context(ctx).Timeout(30 * time.Second)
+	defer page.CancelTimeout()
 
-	logrus.Infof("打开 feed 正文: %s", feedID)
-	if err := page.Navigate(makeFeedDetailURL(feedID, xsecToken)); err != nil {
-		return nil, err
+	// 页面已打开时直接读取最新正文与评论，其他情况仍通过原链接导航。
+	var state string
+	if maxAge > 0 {
+		state, _ = feedNoteState(page, feedID, includeReady, maxAge)
+	}
+	if state != "" {
+		logrus.Infof("复用已打开的正文 noteId=%s", feedID)
+	} else {
+		logrus.Infof("打开 feed 正文: %s", feedID)
+		if err := page.Navigate(makeFeedDetailURL(feedID, xsecToken)); err != nil {
+			return nil, err
+		}
 	}
 
 	deadline := time.Now().Add(feedReadyTimeout)
 	for {
 		// 导航过程中执行环境会重建，读取报错时下一轮再试
-		if state, err := feedNoteState(page, feedID); err == nil && state != "" {
-			var note FeedDetail
-			if err := json.Unmarshal([]byte(state), &note); err != nil {
+		if state == "" {
+			state, _ = feedNoteState(page, feedID, includeReady, 0)
+		}
+		if state != "" {
+			if err := CheckPageBlocked(page); err != nil {
+				return nil, err
+			}
+			var initial struct {
+				Note     FeedDetail
+				Comments *CommentList
+			}
+			if err := json.Unmarshal([]byte(state), &initial); err != nil {
 				return nil, fmt.Errorf("failed to unmarshal note: %w", err)
 			}
-			detail := &FeedDetailResponse{Note: note}
+			detail := &FeedDetailResponse{Note: initial.Note}
+			if initial.Comments != nil {
+				detail.Comments = *initial.Comments
+				logrus.Infof("正文带回首批评论 noteId=%s count=%d", feedID, len(detail.Comments.List))
+			}
 			detail.Emojis = readEmojis(page, detail)
 			return detail, nil
 		}
@@ -224,13 +293,19 @@ func (f *FeedDetailAction) readOpenedFeed(ctx context.Context, page *rod.Page, f
 	}
 
 	if loadAllComments {
-		if err := f.loadAllCommentsWithConfig(ctx, page, config); err != nil {
+		if err := f.loadAllCommentsWithConfig(ctx, page, feedID, config); err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			logrus.Warnf("加载全部评论失败: %v", err)
 		}
 	}
 
-	if config.ExpandCommentID != "" {
-		if err := expandCommentReplies(ctx, page, feedID, config.ExpandCommentID); err != nil {
+	if id := config.ExpandCommentID; id != "" {
+		// 后台预取已展开时直接把增量交给前台，不重复点击下一批。
+		if known, ok := config.KnownComments[id]; ok && replyCount(page, feedID, id) > known {
+			logrus.Infof("复用页面已有回复 noteId=%s commentId=%s", feedID, id)
+		} else if err := expandCommentReplies(ctx, page, feedID, id); err != nil {
 			return nil, err
 		}
 	}
@@ -240,7 +315,7 @@ func (f *FeedDetailAction) readOpenedFeed(ctx context.Context, page *rod.Page, f
 		return nil, err
 	}
 
-	detail, err := f.extractFeedDetail(page, feedID)
+	detail, err := f.extractFeedDetail(page, feedID, config)
 	if err != nil {
 		return nil, err
 	}
@@ -297,6 +372,7 @@ func readEmojis(page *rod.Page, detail *FeedDetailResponse) map[string]string {
 
 type commentLoader struct {
 	page   *rod.Page
+	feedID string
 	config CommentLoadConfig
 	stats  *loadStats
 	state  *loadState
@@ -314,9 +390,10 @@ type loadState struct {
 	stagnantChecks int
 }
 
-func (f *FeedDetailAction) loadAllCommentsWithConfig(ctx context.Context, page *rod.Page, config CommentLoadConfig) error {
+func (f *FeedDetailAction) loadAllCommentsWithConfig(ctx context.Context, page *rod.Page, feedID string, config CommentLoadConfig) error {
 	loader := &commentLoader{
 		page:   page,
+		feedID: feedID,
 		config: config,
 		stats:  &loadStats{},
 		state:  &loadState{},
@@ -325,16 +402,39 @@ func (f *FeedDetailAction) loadAllCommentsWithConfig(ctx context.Context, page *
 	return loader.load(ctx)
 }
 
+// 续读时只要指定笔记的数据已够或已明确到底，就不再滚动或等待。展开回复仍走完整流程。
+func (cl *commentLoader) pageReady() bool {
+	if !cl.config.ReusePage || cl.config.ClickMoreReplies {
+		return false
+	}
+	ready, err := cl.page.Eval(`(id, target) => {
+		const entry = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
+		const comments = entry?.comments;
+		return entry?.note?.noteId === id && Array.isArray(comments?.list) &&
+			(comments.list.length >= target || (comments.firstRequestFinish === true && comments.hasMore === false));
+	}`, cl.feedID, cl.config.MaxCommentItems)
+	if err != nil || !ready.Value.Bool() {
+		return false
+	}
+	logrus.Infof("页面评论已就绪 noteId=%s target=%d", cl.feedID, cl.config.MaxCommentItems)
+	return true
+}
+
 func (cl *commentLoader) load(ctx context.Context) error {
 	maxAttempts := cl.calculateMaxAttempts()
 
-	logrus.Info("开始加载评论...")
-	scrollToCommentsArea(cl.page)
-	humanize.Delay(ctx, humanize.BetweenScroll)
-
-	// 检查是否没有评论
-	if cl.checkNoComments() {
+	if cl.pageReady() {
 		return nil
+	}
+	// 已经显示了一级评论时从末条继续，避免每一批都先滚回评论区开头。
+	if cl.config.ReusePage && !cl.config.ClickMoreReplies && getCommentCount(cl.page) > 0 {
+		logrus.Infof("从末条续读评论 noteId=%s known=%d", cl.feedID, len(cl.config.KnownComments))
+	} else {
+		scrollToCommentsArea(cl.page)
+		humanize.Delay(ctx, humanize.BetweenScroll)
+		if cl.checkNoComments() {
+			return nil
+		}
 	}
 
 	for cl.stats.attempts = 0; cl.stats.attempts < maxAttempts; cl.stats.attempts++ {
@@ -361,7 +461,9 @@ func (cl *commentLoader) load(ctx context.Context) error {
 			return nil
 		}
 
-		cl.performScroll(ctx)
+		if cl.performScroll(ctx, currentCount) {
+			return ctx.Err()
+		}
 		cl.handleStagnation(ctx)
 
 		humanize.Delay(ctx, humanize.BetweenScroll)
@@ -400,7 +502,6 @@ func (cl *commentLoader) checkComplete(ctx context.Context) bool {
 
 	currentCount := getCommentCount(cl.page)
 	logrus.Infof("✓ 检测到 'THE END' 元素，已滑动到底部")
-	humanize.Delay(ctx, humanize.BetweenScroll)
 	logrus.Infof("✓ 加载完成: %d 条评论, 尝试次数: %d, 点击: %d, 跳过: %d",
 		currentCount, cl.stats.attempts+1, cl.stats.totalClicked, cl.stats.totalSkipped)
 	return true
@@ -437,8 +538,7 @@ func (cl *commentLoader) clickButtonsWithRetry(ctx context.Context) int {
 }
 
 func (cl *commentLoader) updateState(currentCount int) {
-	totalCount := getTotalCommentCount(cl.page)
-	logrus.Debugf("当前评论: %d, 目标: %d", currentCount, totalCount)
+	logrus.Debugf("当前评论: %d, 目标: %d", currentCount, cl.config.MaxCommentItems)
 
 	if currentCount != cl.state.lastCount {
 		logrus.Infof("✓ 评论增加: %d -> %d (+%d)",
@@ -469,11 +569,18 @@ func (cl *commentLoader) shouldStopAtTarget(currentCount int) bool {
 	return false
 }
 
-func (cl *commentLoader) performScroll(ctx context.Context) {
-	currentCount := getCommentCount(cl.page)
+// 定位到末条可能已触发下一批加载，完成后省去额外的滚轮操作和等待。
+func (cl *commentLoader) performScroll(ctx context.Context, currentCount int) bool {
 	if currentCount > 0 {
 		scrollToLastComment(cl.page)
-		time.Sleep(400 * time.Millisecond) // 技术 settle：等 scrollIntoView 动画落位
+		select {
+		case <-ctx.Done():
+			return true
+		case <-time.After(400 * time.Millisecond): // 等 scrollIntoView 动画落位
+		}
+		if cl.pageReady() {
+			return true
+		}
 	}
 
 	largeMode := cl.state.stagnantChecks >= largeScrollTrigger
@@ -483,6 +590,9 @@ func (cl *commentLoader) performScroll(ctx context.Context) {
 	}
 
 	_, scrollDelta, currentScrollTop := humanScroll(ctx, cl.page, cl.config.ScrollSpeed, largeMode, pushCount)
+	if ctx.Err() != nil || cl.pageReady() {
+		return true
+	}
 
 	if scrollDelta < minScrollDelta || currentScrollTop == cl.state.lastScrollTop {
 		cl.state.stagnantChecks++
@@ -493,6 +603,7 @@ func (cl *commentLoader) performScroll(ctx context.Context) {
 		cl.state.stagnantChecks = 0
 		cl.state.lastScrollTop = currentScrollTop
 	}
+	return false
 }
 
 func (cl *commentLoader) handleStagnation(ctx context.Context) {
@@ -597,6 +708,9 @@ func expandCommentReplies(ctx context.Context, page *rod.Page, feedID, commentID
 				return nil
 			}
 			time.Sleep(100 * time.Millisecond)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		logrus.Warnf("点开评论 %s 的回复后没有新数据", commentID)
 		return nil
@@ -927,15 +1041,14 @@ func moveToCommentScroller(page *rod.Page) {
 	_ = humanize.MoveTo(page, proto.Point{X: float64(vw) / 2, Y: float64(vh) / 2})
 }
 
+// 在页面内定位末条，避免把每条评论都转换为跨进程的元素句柄。
 func scrollToLastComment(page *rod.Page) {
-	// 获取所有主评论元素
-	elements, err := page.Timeout(2 * time.Second).Elements(".parent-comment")
-	if err != nil || len(elements) == 0 {
-		return
+	if _, err := page.Eval(`() => {
+		const list = document.querySelectorAll(".parent-comment");
+		list[list.length - 1]?.scrollIntoView({block: "nearest"});
+	}`); err != nil && page.GetContext().Err() == nil {
+		logrus.Debugf("定位末条评论失败，继续常规滚动: %v", err)
 	}
-	// 滚动到最后一个评论
-	lastComment := elements[len(elements)-1]
-	lastComment.MustScrollIntoView()
 }
 
 // ========== DOM 查询 ==========
@@ -983,14 +1096,15 @@ func getCommentCount(page *rod.Page) int {
 	// 使用retry-go来处理可能的DOM查询失败
 	err := retry.Do(
 		func() error {
-			// 使用 Go 获取评论元素
-			elements, err := page.Timeout(2 * time.Second).Elements(".parent-comment")
+			// 每次计数只传回一个数字，避免逐条获取 DOM 节点。
+			count, err := page.Timeout(2 * time.Second).Eval(`() => document.querySelectorAll(".parent-comment").length`)
 			if err != nil {
 				return err
 			}
-			result = len(elements)
+			result = count.Value.Int()
 			return nil
 		},
+		retry.Context(page.GetContext()),
 		retry.Attempts(3),
 		retry.Delay(100*time.Millisecond),
 		retry.MaxJitter(200*time.Millisecond),
@@ -1005,30 +1119,6 @@ func getCommentCount(page *rod.Page) int {
 	}
 
 	return result
-}
-
-// getTotalCommentCount 取笔记的评论总数，读 __INITIAL_STATE__ 里的
-// interactInfo.commentCount，不依赖评论区文案。取不到返回 0。
-func getTotalCommentCount(page *rod.Page) int {
-	res, err := page.Eval(`() => {
-		const m = window.__INITIAL_STATE__?.note?.noteDetailMap;
-		if (!m) return "";
-		for (const v of Object.values(m)) {
-			const c = v?.note?.interactInfo?.commentCount;
-			if (c !== undefined && c !== null) return String(c);
-		}
-		return "";
-	}`)
-	if err != nil {
-		logrus.Debugf("获取总评论计数失败: %v", err)
-		return 0
-	}
-
-	count, err := strconv.Atoi(strings.TrimSpace(res.Value.Str()))
-	if err != nil {
-		return 0
-	}
-	return count
 }
 
 func checkNoCommentsArea(page *rod.Page) bool {
@@ -1152,63 +1242,33 @@ func checkPageAccessible(page *rod.Page) error {
 
 // ========== 数据提取 ==========
 
-func (f *FeedDetailAction) extractFeedDetail(page *rod.Page, feedID string) (*FeedDetailResponse, error) {
-	var result string
-
-	// 使用retry-go来处理可能的DOM查询失败
-	err := retry.Do(
-		func() error {
-			evalResult := page.MustEval(`() => {
-				if (window.__INITIAL_STATE__ &&
-					window.__INITIAL_STATE__.note &&
-					window.__INITIAL_STATE__.note.noteDetailMap) {
-					const noteDetailMap = window.__INITIAL_STATE__.note.noteDetailMap;
-					return JSON.stringify(noteDetailMap);
-				}
-				return "";
-			}`).String()
-
-			if evalResult != "" {
-				result = evalResult
-				return nil
-			}
-			return fmt.Errorf("无法获取初始状态数据")
-		},
-		retry.Attempts(3),
-		retry.Delay(200*time.Millisecond),
-		retry.MaxJitter(300*time.Millisecond),
-		retry.OnRetry(func(n uint, err error) {
-			logrus.Debugf("提取Feed详情重试 #%d: %v", n, err)
-		}),
-	)
-
+func (f *FeedDetailAction) extractFeedDetail(page *rod.Page, feedID string, config CommentLoadConfig) (*FeedDetailResponse, error) {
+	var detail FeedDetailResponse
+	// 页面可能保留多篇笔记。只读取指定 ID，增量响应只带评论计数及新增、已展开的评论。
+	err := retry.Do(func() error {
+		res, err := page.Eval(`(id, known, focus) => {
+			const entry = window.__INITIAL_STATE__?.note?.noteDetailMap?.[id];
+			if (entry?.note?.noteId !== id) return "";
+			const {note, comments} = entry;
+			if (!known) return JSON.stringify({note, comments});
+			const list = (comments?.list || []).filter(c => focus ? c.id === focus :
+				!c.id || !Object.hasOwn(known, c.id) || (c.subComments?.length || 0) > known[c.id]);
+			return JSON.stringify({note: {noteId: id, interactInfo: note.interactInfo},
+				comments: {list, hasMore: comments?.hasMore, cursor: comments?.cursor}});
+		}`, feedID, config.KnownComments, config.ExpandCommentID)
+		if err != nil {
+			return err
+		}
+		if res.Value.Str() == "" {
+			return fmt.Errorf("页面未包含指定笔记 %s", feedID)
+		}
+		return json.Unmarshal([]byte(res.Value.Str()), &detail)
+	}, retry.Context(page.GetContext()), retry.Attempts(3), retry.Delay(200*time.Millisecond), retry.MaxJitter(300*time.Millisecond))
 	if err != nil {
-		logrus.Errorf("提取Feed详情失败: %v", err)
-		return nil, fmt.Errorf("提取Feed详情失败: %w", err)
+		return nil, fmt.Errorf("提取笔记失败 noteId=%s: %w", feedID, err)
 	}
-
-	if result == "" {
-		return nil, errors.ErrNoFeedDetail
-	}
-
-	var noteDetailMap map[string]struct {
-		Note     FeedDetail  `json:"note"`
-		Comments CommentList `json:"comments"`
-	}
-
-	if err := json.Unmarshal([]byte(result), &noteDetailMap); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal noteDetailMap: %w", err)
-	}
-
-	noteDetail, exists := noteDetailMap[feedID]
-	if !exists {
-		return nil, fmt.Errorf("feed %s not found in noteDetailMap", feedID)
-	}
-
-	return &FeedDetailResponse{
-		Note:     noteDetail.Note,
-		Comments: noteDetail.Comments,
-	}, nil
+	logrus.Infof("提取评论 noteId=%s incremental=%t count=%d", feedID, config.KnownComments != nil, len(detail.Comments.List))
+	return &detail, nil
 }
 
 func makeFeedDetailURL(feedID, xsecToken string) string {

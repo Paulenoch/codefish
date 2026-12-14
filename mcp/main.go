@@ -45,6 +45,10 @@ func main() {
 
 	// 初始化服务
 	xiaohongshuService := NewXiaohongshuService()
+	// 已登录的无头实例提前准备空白页，启动期间不请求推荐或笔记。
+	if headless && cookieVersion() != "" {
+		go xiaohongshuService.reads.warm()
+	}
 
 	// 创建并启动应用服务器
 	appServer := NewAppServer(xiaohongshuService, token)

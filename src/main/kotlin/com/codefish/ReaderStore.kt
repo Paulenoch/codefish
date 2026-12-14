@@ -164,6 +164,8 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     private val attemptedPrefetch = mutableSetOf<NoteKey>()
     private var visible = emptyList<FeedItem>()
     private var connected = false
+    private var readerActive = true
+    private var direction = 1
 
     init {
         scope.launch(Dispatchers.EDT) {
@@ -192,8 +194,26 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
 
     /** 打开工具窗后沿用项目里的会话，首次显示时请求推荐。 */
     fun connect() {
+        readerActive = true
         connected = true
         if (session.id == 0L && listJob?.isActive != true) loadList(BrowseKind.FEED, "", refresh = false)
+    }
+
+    /** 切到 AI 面板时停止后台读取，同一篇已由前台接管的请求继续执行。 */
+    fun setReaderActive(active: Boolean) {
+        if (readerActive == active) return
+        readerActive = active
+        val current = state.value
+        LOG.info("CodeFish 阅读器可见性 session=${current.sessionId} active=$active")
+        if (active) {
+            scheduleIdle()
+            return
+        }
+        cancelPrefetch()
+        refreshJob?.cancel()
+        warmImageJob?.cancel()
+        cancelOtherBackground(current.items.getOrNull(current.index)?.key?.takeIf { current.noteRequest != null })
+        if (current.commentsRequest == null) replyFlight?.job?.cancel()
     }
 
     /** 保留 Swing 刷新推荐的原有入口。 */
@@ -296,7 +316,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
         item.summary?.let { return excerpt(it) }
         val note = notes[item.key] ?: return null
         return if (note.content.isBlank()) {
-            if (note.images.isEmpty()) "暂无文字正文" else "图片笔记 · 无正文摘要"
+            null
         } else excerpt(note.content)
     }
 
@@ -330,6 +350,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
         refreshJob?.cancel()
         val current = state.value
         val item = current.items.getOrNull(index) ?: return
+        if (!navigating) direction = 1
         if (!retry && current.index == index && (current.note != null || current.noteRequest != null)) {
             mutableState.value = current.copy(reading = true)
             scheduleIdle()
@@ -371,7 +392,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
                 // 只有连续按键切换且尚未预取时才防抖。等待期间可能已经填好缓存。
                 if (navigating && firstDetails[item.key] == null) delay(120.milliseconds)
                 val preloaded = if (retry) null else notes[item.key] ?: firstDetails[item.key]?.result?.await()?.getOrNull()
-                val note = preloaded ?: firstDetail(item).await()?.getOrThrow() ?: return@launch
+                val note = preloaded ?: firstDetail(item, retry = retry).await()?.getOrThrow() ?: return@launch
                 LOG.info("CodeFish 正文就绪 noteId=${item.id} shared=${preloaded != null} elapsedMs=${started.elapsedNow().inWholeMilliseconds}")
                 if (state.value.noteRequest != requestId) return@launch
                 session.visited.add(item.key)
@@ -395,12 +416,13 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     }
 
     /** 合并预取、可见摘要和阅读器的首批详情请求。 */
-    private fun firstDetail(item: FeedItem, background: Boolean = false): Deferred<Result<Note>?> {
+    private fun firstDetail(item: FeedItem, background: Boolean = false, retry: Boolean = false): Deferred<Result<Note>?> {
         firstDetails[item.key]?.let { return it.result }
         val generation = cacheGeneration
         val result = scope.async(Dispatchers.EDT, start = CoroutineStart.LAZY) {
             try {
-                val detail = withContext(Dispatchers.IO) { provider.getNoteDetail(item, background = background, noteOnly = true) }
+                // 主动重试需要重新打开页面，普通点击和预取可复用近期已打开的正文。
+                val detail = withContext(Dispatchers.IO) { provider.getNoteDetail(item, background = background, noteOnly = true, reusePage = !retry) }
                 if (detail == null || cacheGeneration != generation) {
                     attemptedPrefetch.remove(item.key)
                     LOG.info("CodeFish 跳过预加载 noteId=${item.id} busy=${detail == null}")
@@ -408,13 +430,17 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
                 } else Result.success(detail.also {
                     notes.put(item.key, it)
                     // 仅提前准备首图，避免图集占满当前阅读页的下载通道。
-                    if (background && state.value.options.loadImages && state.value.options.prefetchNext) {
+                    if (background && readerActive && state.value.options.loadImages && state.value.options.prefetchNext) {
                         val image = it.images.firstOrNull()
                         if (image != null && warmImageJob?.isActive != true) {
                             warmImageJob = scope.launch(Dispatchers.EDT) { images.load(image.thumbnailUrl, WEB_THUMBNAIL_SIZE, ImagePriority.NOTE) }
                         }
                     }
-                    mutableState.value = state.value.copy(contentRevision = state.value.contentRevision + 1)
+                    // 前台在 open 中一次性发布完整正文，后台只在列表可见时更新摘要。
+                    val current = state.value
+                    if (background && current.noteRequest == null && (!current.reading || current.layout != Layout.COMPACT)) {
+                        mutableState.value = current.copy(contentRevision = current.contentRevision + 1)
+                    }
                 })
             } catch (error: XhsApiException) {
                 Result.failure(error)
@@ -450,12 +476,12 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     /** 正文先显示，评论未到时接着补；深入模式直接按上限读取。 */
     private fun loadInitialComments(note: Note) {
         if (state.value.depth == ReadingDepth.DEEP) showMoreComments(deep = true)
-        else if (note.commentsPending) showMoreComments()
+        else if (note.commentsPending && state.value.showComments) showMoreComments()
     }
 
     /** 空闲时先考虑下一篇，再按可见范围和预算补摘要。 */
     private fun scheduleIdle() {
-        if (!connected || idleJob?.isActive == true) return
+        if (!connected || !readerActive || idleJob?.isActive == true) return
         val current = state.value
         if (!canReadInBackground(current)) return
         idleJob = scope.launch(Dispatchers.EDT) {
@@ -465,14 +491,25 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
                 replyFlight?.job?.join()
                 if (!canReadInBackground(state.value)) return@launch
                 val reading = state.value
+                // 首页只在首张卡片停留且尚未选择笔记时预取一次，滚动不会逐条打开整批推荐。
+                if (!reading.reading && reading.index < 0 && reading.kind == BrowseKind.FEED && reading.filter.isBlank() &&
+                    reading.options.prefetchNext && refreshJob?.isActive != true && attemptedPrefetch.isEmpty()) {
+                    val first = reading.items.firstOrNull()
+                    if (first != null && first == visible.firstOrNull() && notes[first.key] == null) {
+                        attemptedPrefetch += first.key
+                        LOG.info("CodeFish 首页首条预取 session=${reading.sessionId} noteId=${first.id}")
+                        val result = firstDetail(first, background = true).await()
+                        if (result == null || result.isFailure) return@launch
+                    }
+                }
                 if (reading.reading && reading.note != null && reading.options.prefetchNext) {
-                    // 依次预加载后面几篇，每轮都确认前台仍空闲
+                    // 沿最后一次 J/K 导航方向预取，每轮都确认前台仍空闲
                     for (offset in 1..PREFETCH_COUNT) {
-                        val next = queueNext(reading, offset) ?: break
+                        val next = queueNext(reading, direction * offset) ?: break
                         if (next.key in attemptedPrefetch || notes[next.key] != null) continue
                         if (!canReadInBackground(state.value)) return@launch
                         attemptedPrefetch += next.key
-                        LOG.info("CodeFish 预加载 noteId=${next.id} offset=$offset")
+                        LOG.info("CodeFish 预加载 noteId=${next.id} offset=${direction * offset}")
                         val result = firstDetail(next, background = true).await()
                         if (result == null || result.isFailure) break
                     }
@@ -501,12 +538,12 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
 
     /** 逐条补齐眼前评论的首批回复，每条只自动取一次。 */
     private suspend fun prefetchReplies() {
-        while (state.value.reading && canReadInBackground(state.value)) {
+        while (state.value.reading && state.value.showComments && canReadInBackground(state.value)) {
             val item = state.value.items.getOrNull(state.value.index) ?: return
             val comment = state.value.note?.let(::nextReplies) ?: return
             val commentId = comment.id ?: return
             attemptedReplies += commentId
-            // 单独起任务：前台操作只等它结束，不中断，否则 MCP 会丢掉已打开的页面
+            // 同一条回复由前台复用，其他前台操作可以取消这次预取。
             val job = scope.launch(Dispatchers.EDT) { loadReplies(item, comment, commentId) }
             replyFlight = ReplyFlight(commentId, job)
             job.join()
@@ -526,7 +563,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     private suspend fun loadReplies(item: FeedItem, comment: Comment, commentId: String) {
         val generation = cacheGeneration
         try {
-            val fresh = withContext(Dispatchers.IO) { provider.getNoteDetail(item, background = true, replyOf = commentId) }
+            val fresh = withContext(Dispatchers.IO) { provider.getNoteDetail(item, background = true, replyOf = commentId, known = listOf(comment)) }
             if (fresh == null) {
                 // 通道正忙，下次空闲再取
                 attemptedReplies -= commentId
@@ -551,7 +588,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
 
     /** 前台请求优先，隐藏工具窗口时不调度图片摘要或下一篇。 */
     private fun canReadInBackground(current: ReaderState): Boolean =
-        current.connection == Connection.CONNECTED && current.listRequest == null && current.noteRequest == null &&
+        readerActive && current.connection == Connection.CONNECTED && current.listRequest == null && current.noteRequest == null &&
             current.commentsRequest == null && ToolWindowManager.getInstance(project).getToolWindow("CodeFish")?.isVisible == true
 
     /** 停止排队中的低优先级工作，已发出的详情仍可被前台复用。 */
@@ -577,7 +614,9 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     fun toggleComments() {
         val current = state.value
         if (current.note != null) {
+            if (current.showComments && current.commentsRequest == null) replyFlight?.job?.cancel()
             mutableState.value = current.copy(showComments = !current.showComments)
+            if (!current.showComments && current.note.commentsPending) showMoreComments()
             rememberNoteView()
         }
     }
@@ -588,6 +627,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
         val current = state.value
         mutableState.value = current.copy(depth = depth, showComments = depth != ReadingDepth.QUICK)
         if (depth == ReadingDepth.DEEP && current.note != null) showMoreComments(deep = true)
+        else if (depth == ReadingDepth.STANDARD && current.note?.commentsPending == true) showMoreComments()
         rememberNoteView()
     }
 
@@ -616,6 +656,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
 
         cancelPrefetch()
         cancelOtherBackground(item.key)
+        replyFlight?.job?.cancel()
         val requestId = ++nextId
         // 首批评论不必滚动页面，按普通详情读取，也不改变用户的展开状态。
         val firstBatch = note.commentsPending && !deep
@@ -623,7 +664,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
             commentsStatus = "", commentsRequest = requestId)
         commentsJob = scope.launch(Dispatchers.EDT) {
             try {
-                val fresh = withContext(Dispatchers.IO) { provider.getNoteDetail(item, commentLimit = target.takeUnless { firstBatch }) } ?: return@launch
+                val fresh = withContext(Dispatchers.IO) { provider.getNoteDetail(item, commentLimit = target.takeUnless { firstBatch }, known = note.comments) } ?: return@launch
                 if (state.value.commentsRequest != requestId) return@launch
                 // 等待期间预取可能已补上回复，以最新内容为准
                 val latest = state.value.note ?: return@launch
@@ -665,6 +706,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
 
         cancelPrefetch()
         cancelOtherBackground(item.key)
+        if (replyFlight?.commentId != commentId) replyFlight?.job?.cancel()
         val requestId = ++nextId
         mutableState.value = current.copy(commentsRequest = requestId, loadingMoreComments = true,
             repliesKey = commentId, repliesStatus = "")
@@ -682,7 +724,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
                         return@launch
                     }
                 }
-                val fresh = withContext(Dispatchers.IO) { provider.getNoteDetail(item, replyOf = commentId) } ?: return@launch
+                val fresh = withContext(Dispatchers.IO) { provider.getNoteDetail(item, replyOf = commentId, known = listOf(comment)) } ?: return@launch
                 if (state.value.commentsRequest != requestId) return@launch
                 val latest = state.value.note ?: return@launch
                 val expanded = latest.copy(comments = mergeComments(latest.comments, fresh.comments), emojis = latest.emojis + fresh.emojis)
@@ -768,7 +810,10 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
         return scope.launch(dispatcher) { onComplete(images.load(url, size, priority)) }
     }
 
-    /** WebView 只接收已校验和解码的小图，图片地址留在 Kotlin 内。 */
+    /** WebView 缩略图与预加载共用同一尺寸和内存缓存。 */
+    fun loadThumbnail(url: String, onComplete: (ImageIcon?) -> Unit): Job = loadImage(url, WEB_THUMBNAIL_SIZE, ImagePriority.NOTE, onComplete)
+
+    /** 面板内展开的原图按需编码，图片地址留在 Kotlin 内。 */
     fun loadImageData(url: String, priority: ImagePriority, size: Int = WEB_THUMBNAIL_SIZE, onComplete: (String?) -> Unit): Job = scope.launch(Dispatchers.EDT) {
         val icon = images.load(url, size, priority)
         val png = icon?.let {
@@ -788,6 +833,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     fun navigate(offset: Int) {
         val current = state.value
         val item = queueNext(current, offset) ?: return
+        direction = if (offset < 0) -1 else 1
         open(current.items.indexOfFirst { it.key == item.key }, navigating = true)
     }
 
@@ -819,18 +865,22 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     }
 
     /** 在项目内收藏或取消收藏，永远只改变本地集合。 */
-    fun toggleSaved() {
+    fun toggleSaved(id: String? = null) {
         val current = state.value
-        val item = current.items.getOrNull(current.index) ?: return
+        val item = if (id == null) current.items.getOrNull(current.index) ?: return else current.items.firstOrNull { it.id == id } ?: return
         if (saved.remove(item.key) == null) {
             saved[item.key] = item
             if (saved.size > SAVED_LIMIT) saved.remove(saved.keys.first())
         }
+        LOG.info("CodeFish 本地收藏 session=${session.id} noteId=${item.id} saved=${item.key in saved}")
         mutableState.value = current.copy(contentRevision = current.contentRevision + 1)
     }
 
     /** 已打开的收藏队列维持稳定，重新点收藏入口时取得最新列表。 */
     fun showSaved() = activate(BrowseSession(++nextId, BrowseKind.SAVED, "", saved.values.toList()))
+
+    /** 按当前会话标记已读，后台预取不计入。 */
+    fun isVisited(key: NoteKey): Boolean = key in session.visited
 
     fun isSaved(key: NoteKey?): Boolean = key != null && key in saved
     fun canContinueSummaries(): Boolean = visible.any { it.summary == null && notes[it.key] == null } &&
@@ -921,6 +971,7 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
         listJob?.cancel()
         refreshJob?.cancel()
         cancelPrefetch()
+        if (state.value.commentsRequest == null) replyFlight?.job?.cancel()
         // 已被前台复用的预取保留到列表实际切换。
         val pending = state.value.takeIf { it.noteRequest != null }
         cancelOtherBackground(pending?.items?.getOrNull(pending.index)?.key)
@@ -938,10 +989,10 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
                 val started = TimeSource.Monotonic.markNow()
                 diskClearJob?.join()
                 val previous = if (kind == BrowseKind.FEED && !refresh) withContext(Dispatchers.IO) { disk.snapshot() } else null
-                val result = if (cached == null) withContext(Dispatchers.IO) { fetchList(kind, query, previous) } else null
+                val result = if (cached == null) withContext(Dispatchers.IO) { fetchList(kind, query, previous, refresh) } else null
                 val restored = previous != null && previous === result
                 // 用户在校验期间清缓存时，改为读新列表，避免旧快照重新显示。
-                if (restored && generation != disk.generation) {
+                if (kind == BrowseKind.FEED && !refresh && generation != disk.generation) {
                     mutableState.value = state.value.copy(listRequest = null, listStatus = "")
                     listJob = null
                     recommend()
@@ -996,8 +1047,8 @@ internal class ReaderStore(private val project: Project, private val scope: Coro
     }
 
     /** 直接读取列表，失败时再查登录状态，省去每次打开的登录检查。 */
-    private suspend fun fetchList(kind: BrowseKind, query: String, snapshot: FeedSnapshot?): FeedSnapshot = try {
-        if (kind == BrowseKind.FEED) provider.getFeeds(snapshot) else FeedSnapshot(provider.search(query), "", System.currentTimeMillis())
+    private suspend fun fetchList(kind: BrowseKind, query: String, snapshot: FeedSnapshot?, refresh: Boolean): FeedSnapshot = try {
+        if (kind == BrowseKind.FEED) provider.getFeeds(snapshot, refresh) else FeedSnapshot(provider.search(query), "", System.currentTimeMillis())
     } catch (error: XhsApiException) {
         if (checkedLogin || error.loginRequired || error.serviceUnavailable) throw error
         LOG.info("CodeFish 列表读取失败，检查登录状态 kind=$kind")

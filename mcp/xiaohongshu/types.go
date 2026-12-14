@@ -51,6 +51,9 @@ func onlyNotes(feeds []Feed) []Feed {
 
 // NoteCard 表示笔记卡片信息
 type NoteCard struct {
+	// 原始推荐有正文片段时才透传，缺失时不额外拉取详情。
+	Desc         string       `json:"desc,omitempty"`
+	Summary      string       `json:"summary,omitempty"`
 	Type         string       `json:"type"`
 	DisplayTitle string       `json:"displayTitle"`
 	User         User         `json:"user"`

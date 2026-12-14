@@ -100,7 +100,7 @@ class CodeFishConfigurable : Configurable {
     private val mode = ComboBox(arrayOf("纯文本", "Markdown 风格"))
     private val comments = JBCheckBox("打开笔记时显示评论")
     private val images = JBCheckBox("自动加载封面和笔记缩略图")
-    private val prefetch = JBCheckBox("预加载停留的卡片和后续笔记")
+    private val prefetch = JBCheckBox("预加载首页首条、停留的卡片和后续笔记")
     private val capacity = ComboBox(cacheChoices)
     private val summaries = ComboBox(summaryChoices)
     private val nativeReader = JBCheckBox("使用原生 Swing 阅读器")

@@ -51,10 +51,9 @@ internal interface ContentProvider {
     val platform: Platform
     suspend fun checkHealth()
     suspend fun isLoggedIn(): Boolean
-    suspend fun getFeeds(snapshot: FeedSnapshot?): FeedSnapshot
+    suspend fun getFeeds(snapshot: FeedSnapshot?, refresh: Boolean = true): FeedSnapshot
     suspend fun search(keyword: String): List<FeedItem>
-    suspend fun getNoteDetail(item: FeedItem, commentLimit: Int? = null, background: Boolean = false, noteOnly: Boolean = false,
-        replyOf: String? = null): Note?
+    suspend fun getNoteDetail(item: FeedItem, commentLimit: Int? = null, background: Boolean = false, noteOnly: Boolean = false, replyOf: String? = null, known: List<Comment> = emptyList(), reusePage: Boolean = true): Note?
 }
 
 internal data class Platform(val id: String, val title: String, val enabled: Boolean, val moreComments: Boolean = false)
@@ -126,50 +125,55 @@ internal class XhsApiClient(private val settings: CodeFishSettings) : ContentPro
         browserLane.withPermit { request<LoginDto>("/api/v1/login/status").loggedIn }
 
     /** 取得推荐结果并保留打开笔记所需的 ID 和 token。 */
-    override suspend fun getFeeds(snapshot: FeedSnapshot?): FeedSnapshot =
-        browserLane.withPermit {
-            // 老版本忽略请求头并正常返回列表。新版本在登录文件未变化时才允许复用。
-            val result = request<FeedsDto>("/api/v1/feeds/list", feedScope = snapshot?.cacheScope)
-            if (snapshot != null && result.reuseCached) snapshot
-            else FeedSnapshot(result.toItems(), result.cacheScope, System.currentTimeMillis())
-        }
+    override suspend fun getFeeds(snapshot: FeedSnapshot?, refresh: Boolean): FeedSnapshot {
+        // 老版本忽略请求头并正常返回列表。新版本在登录文件未变化时才允许复用。
+        // 缓存校验和恢复不在本地等待预取，服务端合并同一登录会话的恢复请求。
+        val result = request<FeedsDto>("/api/v1/feeds/list", feedScope = snapshot?.cacheScope, feedMode = if (refresh) "refresh" else "restore")
+        if (snapshot != null && result.reuseCached) return snapshot
+        val items = result.toItems()
+        LOG.info("CodeFish 推荐返回 refresh=$refresh count=${items.size} summaries=${items.count { it.summary != null }}")
+        return FeedSnapshot(items, result.cacheScope, result.createdAt ?: System.currentTimeMillis())
+    }
 
     /** 用 JSON 发送关键词，复用推荐列表的数据映射。 */
     override suspend fun search(keyword: String): List<FeedItem> =
         browserLane.withPermit { request<FeedsDto>("/api/v1/feeds/search", json.encodeToString(SearchRequest(keyword))).toItems() }
 
     /** 读取正文与首批评论，保留上游已返回的二级回复。 */
-    override suspend fun getNoteDetail(item: FeedItem, commentLimit: Int?, background: Boolean, noteOnly: Boolean,
-        replyOf: String?): Note? {
-        if (!background) return browserLane.withPermit { fetchDetail(item, commentLimit, noteOnly, replyOf) }
+    override suspend fun getNoteDetail(item: FeedItem, commentLimit: Int?, background: Boolean, noteOnly: Boolean, replyOf: String?, known: List<Comment>, reusePage: Boolean): Note? {
+        if (!background) return browserLane.withPermit { fetchDetail(item, commentLimit, noteOnly, replyOf, known, false, reusePage) }
         // 低优先级任务只使用空闲通道，不排在主动操作前面。
         if (!browserLane.tryAcquire()) return null
         return try {
-            fetchDetail(item, commentLimit, noteOnly, replyOf)
+            fetchDetail(item, commentLimit, noteOnly, replyOf, known, true, reusePage)
         } finally {
             browserLane.release()
         }
     }
 
-    /** noteOnly 只取正文，评论随后在同一页面补齐；旧版 MCP 忽略新字段，仍一次返回全部。 */
-    private suspend fun fetchDetail(item: FeedItem, commentLimit: Int?, noteOnly: Boolean, replyOf: String?): Note {
+    /** 优先取正文，已就绪的评论随正文返回。旧 MCP 忽略增量参数，继续合并完整结果。 */
+    private suspend fun fetchDetail(item: FeedItem, commentLimit: Int?, noteOnly: Boolean, replyOf: String?, known: List<Comment>, background: Boolean, reusePage: Boolean): Note? {
+        // 仅传 ID 和已有回复数，允许旧 MCP 忽略字段后返回完整列表。
+        val counts = buildMap { for (comment in known) comment.id?.let { put(it, comment.replies.size) } }
         val config = commentLimit?.let(::CommentLoadRequest)
-        val body = json.encodeToString(DetailRequest(item.id, item.token, config != null, config, noteOnly, reusePage = !noteOnly, expandCommentId = replyOf))
-        val detail = request<DetailEnvelopeDto>("/api/v1/feeds/detail", body, item.id)
+        val body = json.encodeToString(DetailRequest(item.id, item.token, config != null, config, noteOnly, reusePage = reusePage, expandCommentId = replyOf, knownComments = counts))
+        val detail = request<DetailEnvelopeDto>("/api/v1/feeds/detail", body, item.id, background = background)
         if (detail.feedId != item.id) throw XhsApiException("服务返回了另一篇笔记，请重试。")
-        val note = detail.data.note
+        if (background && detail.skipped) return null
+        val data = detail.data ?: throw XhsApiException("服务未返回笔记，请重试。")
+        val note = data.note
         return Note(
             title = note.title.orEmpty().ifBlank { item.title },
             author = note.user.name().ifBlank { item.author },
             content = note.desc.orEmpty(),
             likedCount = note.interactInfo?.likedCount.orEmpty(),
             images = note.images.orEmpty().mapNotNull(ImageDto::toNoteImage),
-            comments = detail.data.comments?.list.orEmpty().map { it.toComment(includeReplies = true) },
+            comments = data.comments?.list.orEmpty().map { it.toComment(includeReplies = true) },
             // 评论未读时保留加载入口
-            hasMoreComments = detail.commentsPending || detail.data.comments?.hasMore == true,
+            hasMoreComments = detail.commentsPending || data.comments?.hasMore == true,
             commentCount = note.interactInfo?.commentCount?.takeIf(String::isNotBlank),
             commentsPending = detail.commentsPending,
-            emojis = detail.data.emojis.orEmpty(),
+            emojis = data.emojis.orEmpty(),
         )
     }
 
@@ -184,12 +188,14 @@ internal class XhsApiClient(private val settings: CodeFishSettings) : ContentPro
     }
 
     /** 统一处理 HTTP 状态和响应结构。日志保留定位字段，省略账号、请求体和上游响应内容。 */
-    private suspend inline fun <reified T> request(path: String, body: String? = null, noteId: String? = null, feedScope: String? = null): T {
+    private suspend inline fun <reified T> request(path: String, body: String? = null, noteId: String? = null, feedScope: String? = null, feedMode: String? = null, background: Boolean = false): T {
         val options = settings.state
         val request = HttpRequest.newBuilder(URI.create(options.endpoint).resolve(path))
             .timeout(Duration.ofSeconds(options.timeoutSeconds.toLong()))
             .header("Accept", "application/json")
             .apply {
+                if (background) header("X-CodeFish-Priority", "prefetch")
+                if (feedMode != null) header("X-CodeFish-Feed-Mode", feedMode)
                 if (feedScope != null) header("X-CodeFish-Feed-Scope", feedScope)
                 if (path != "/health") {
                     settings.getToken(options.endpoint, options.hasToken)?.let { header("Authorization", "Bearer $it") }
@@ -293,7 +299,7 @@ private data class HealthDto(val status: String)
 private data class LoginDto(@SerialName("is_logged_in") val loggedIn: Boolean)
 
 @Serializable
-private data class FeedsDto(val feeds: List<FeedDto>? = null, val cacheScope: String = "", val reuseCached: Boolean = false)
+private data class FeedsDto(val feeds: List<FeedDto>? = null, val cacheScope: String = "", val reuseCached: Boolean = false, val createdAt: Long? = null)
 
 @Serializable
 private data class FeedDto(
@@ -342,13 +348,14 @@ private data class DetailRequest(
     @SerialName("note_only") val noteOnly: Boolean = false,
     @SerialName("reuse_page") val reusePage: Boolean = false,
     @SerialName("expand_comment_id") val expandCommentId: String? = null,
+    @SerialName("known_comments") val knownComments: Map<String, Int>,
 )
 
 @Serializable
 private data class CommentLoadRequest(@SerialName("max_comment_items") val maxCommentItems: Int)
 
 @Serializable
-private data class DetailEnvelopeDto(@SerialName("feed_id") val feedId: String, val data: NoteWithCommentsDto,
+private data class DetailEnvelopeDto(@SerialName("feed_id") val feedId: String, val data: NoteWithCommentsDto? = null, val skipped: Boolean = false,
     @SerialName("comments_pending") val commentsPending: Boolean = false,
 )
 
@@ -483,7 +490,10 @@ internal class ReaderDiskCache(projectHash: String) {
 }
 
 /** Swing 复用解码后的像素，JCEF 复用同一小图的 PNG。 */
-internal class ReaderThumbnail(icon: ImageIcon, val png: ByteArray) : ImageIcon(icon.image)
+internal class ReaderThumbnail(icon: ImageIcon, val png: ByteArray) : ImageIcon(icon.image) {
+    // 相同缩略图滚回视区时保持 URL 稳定，避免浏览器重复加载。
+    val resourceId by lazy { java.util.UUID.randomUUID().toString() }
+}
 
 /** 从 CDN 加载图片，限制并发与解码尺寸，避免滚动列表时占用 IDE 线程。 */
 internal class ReaderImages(private val scope: CoroutineScope, private val disk: ReaderDiskCache) {
@@ -579,6 +589,8 @@ internal class ReaderImages(private val scope: CoroutineScope, private val disk:
             !host.endsWith(".xhscdn.com") && host != EMOJI_HOST
         ) throw IOException("unsupported image URL")
         val connection = uri.toURL().openConnection() as HttpURLConnection
+        // 正常读完并关闭响应流后让 JDK 复用 CDN 连接；异常或超限时才断开。
+        var complete = false
         try {
             connection.instanceFollowRedirects = false
             connection.connectTimeout = 5_000
@@ -589,9 +601,9 @@ internal class ReaderImages(private val scope: CoroutineScope, private val disk:
             if (connection.contentLengthLong > MAX_IMAGE_BYTES) throw IOException("image too large")
             return connection.inputStream.use { input ->
                 input.readNBytes(MAX_IMAGE_BYTES + 1).also { if (it.size > MAX_IMAGE_BYTES) throw IOException("image too large") }
-            }
+            }.also { complete = true }
         } finally {
-            connection.disconnect()
+            if (!complete) connection.disconnect()
         }
     }
 
